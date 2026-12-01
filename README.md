@@ -38,8 +38,9 @@ versions only, skip it with `--offline`), and the requests to the site you give 
 | PL-008 | critical, high | Row level security not enabled on a public table | Row level security is not enabled |
 | PL-014 | critical, high, medium | A view in `public` without `security_invoker`, or a materialized view, still selectable by `anon` or `authenticated` | View skips row level security |
 | PL-038 | critical, high | A membership table (team, org, workspace, tenant) that other tables' policies trust, where a signed-in user can insert their own row or change its team id: inserting (my id, your team id) makes every "is the caller a member" policy say yes. Critical when the tables behind it hold personal columns | Any signed-in user can add themselves to any team |
+| PL-041 | critical, high | A `security definer` function that runs a pgvector similarity search (`<=>`, `<#>`, `<->`) over a per-user table with an embedding column, without `auth.uid()` in its body (a user id taken as a parameter, even one defaulting to `auth.uid()`, does not count). Critical when `anon` can call it, high when only signed-in users can; not flagged for shared knowledge bases or service-role-only functions. A vector table with RLS off is a critical PL-008 | AI document search skips row level security |
 
-The SQL checks (PL-001 to PL-008, PL-014 and PL-038) read the text of the Supabase `*.sql` files in the repository (see Limits), except dependency and build
+The SQL checks (PL-001 to PL-008, PL-014, PL-038 and PL-041) read the text of the Supabase `*.sql` files in the repository (see Limits), except dependency and build
 folders such as `node_modules` and `dist`. They do not run the SQL and do not test anything.
 Migrations are read in order, one project folder at a time.
 

@@ -12,7 +12,8 @@ TITLES = {"PL-001": "Anyone with the public key can read personal data", "PL-002
           "PL-003": "Row level security is on but the table has no policies", "PL-004": "UPDATE policy without WITH CHECK",
           "PL-005": "Policy is always true", "PL-006": "SECURITY DEFINER function exposure", "PL-007": "Public storage bucket",
           "PL-008": "Row level security is not enabled",
-          "PL-014": "View skips row level security", "PL-038": "Any signed-in user can add themselves to any team"}
+          "PL-014": "View skips row level security", "PL-038": "Any signed-in user can add themselves to any team",
+          "PL-041": "AI document search skips row level security"}
 FIXES = {
     "PL-001": "Limit the policy to the row owner, for example using (auth.uid() = user_id), or drop the anon role from it.",
     "PL-002": "Scope the policy to the row owner, for example using (auth.uid() = user_id), instead of any signed-in user.",
@@ -28,6 +29,9 @@ FIXES = {
               "add members through a security definer function that checks an invite or that the caller is an admin of that team; "
               "or require it in the policy, for example with check (exists (select 1 from members m where m.team_id = team_id and "
               "m.user_id = auth.uid() and m.role = 'admin')).",
+    "PL-041": "Filter by the caller inside the function: add where owner_id = auth.uid() (do not take the user id as a parameter), "
+              "or make it security invoker so the table's owner-only policies apply; revoke execute from anon. For HNSW indexes "
+              "under RLS, set hnsw.iterative_scan = relaxed_order so a user still gets their own matches.",
 }
 RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 PERSONAL = re.compile(r"email|phone|address|dob|birth|ssn|passport", re.I)
@@ -72,6 +76,11 @@ JOIN_GUARD = re.compile(r"\bselect\b|\bexists\b|invit|\brole\b|admin|owner", re.
 
 # ---- SQL scanning ------------------------------------------------------------------------------------------------
 
+VECTOR_TYPE = re.compile(r"^\s*(?:\"[^\"]+\"|[A-Za-z_][\w$]*)\s+(?:\w+\s*\.\s*)?(?:vector|halfvec|sparsevec)\b", re.I)
+REVOKE_FUNCTION = re.compile(rf"^revoke\s+(?:grant\s+option\s+for\s+)?(?:execute|all)(?:\s+privileges)?\s+on\s+function\s+({NAME})"
+                             r".*?\bfrom\s+(.*)$", F)
+VECTOR_OP = re.compile(r"<=>|<#>|<->|<\+>|<~>|<%>")  # pgvector distance operators: the function runs a similarity search
+OWNER_COL = re.compile(r"^(?:created_by|owner|author|author_id|creator_id|uploaded_by|tenant)$", re.I)
 # Alternatives start with different characters, so matching is linear (Python 3.9 has no possessive quantifiers).
 QUOTED = {"'": re.compile(r"'(?:[^']|'')*'"), '"': re.compile(r'"(?:[^"]|"")*"')}
 
@@ -211,6 +220,15 @@ def is_true(expr):
 
 # ---- analysis ----------------------------------------------------------------------------------------------------
 
+def fn_body(st):
+    """The function body: the first dollar-quoted block, or the first 'as' string literal; whole statement if neither."""
+    if (m := DOLLAR.search(st)) and (e := st.find(m.group(0), m.end())) > 0:
+        return st[m.end():e]
+    if (m := re.search(r"\bas\s*'((?:[^']|'')*)'", st, re.I)):
+        return m.group(1)
+    return st
+
+
 def analyze(files):
     """files: [(path, sql)] in migration order. Returns (tables, findings)."""
     tables, functions, buckets, findings, views = {}, {}, [], [], {}
@@ -225,12 +243,13 @@ def analyze(files):
                 continue
             if (m := CREATE_TABLE.match(st)):
                 schema, t = norm(m.group(1))
-                if schema != "public":
-                    continue
+                if schema != "public" or (t in tables and re.search(r"\bif\s+not\s+exists\b", st[:m.end()], re.I)):
+                    continue  # IF NOT EXISTS on an existing table is a no-op in Postgres
                 body, _ = balanced(st, m.end() - 1)
                 cols = [re.match(rf"\s*({IDENT})", p).group(1).strip('"').lower() for p in split_top(body or "")
                         if re.match(rf"\s*{IDENT}", p) and not re.match(r"\s*(constraint|primary|unique|foreign|check|exclude|like)\b", p, re.I)]
-                tables[t] = {"name": t, "rls": False, "policies": {}, "columns": cols, "file": path, "line": line, "stmt": st}
+                vec = any(VECTOR_TYPE.match(p) for p in split_top(body or ""))
+                tables[t] = {"name": t, "rls": False, "policies": {}, "columns": cols, "vector": vec, "file": path, "line": line, "stmt": st}
             elif (m := ALTER_TABLE.match(st)):
                 schema, t = norm(m.group(1))
                 if schema != "public" or t not in tables:
@@ -243,6 +262,8 @@ def analyze(files):
                 for col in re.findall(rf"\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?({IDENT})", action, re.I):
                     if col.lower() not in ("constraint", "primary", "unique", "foreign", "check", "exclude"):
                         tables[t]["columns"].append(col.strip('"').lower())
+                if re.search(rf"\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?{IDENT}\s+(?:\w+\s*\.\s*)?(?:vector|halfvec|sparsevec)\b", action, re.I):
+                    tables[t]["vector"] = True
             elif (m := DROP_TABLE.match(st)):
                 for nm in TRAILING_DROP.sub("", st[m.end():].rstrip()).split(","):
                     if len(nm.strip()) <= MAX_NAME:
@@ -269,7 +290,15 @@ def analyze(files):
                 outside = outside_dollar(st)
                 functions[fn] = {"definer": bool(re.search(r"\bsecurity\s+definer\b", outside, re.I)),
                                  "search_path": bool(re.search(r"\bset\s+search_path\b", outside, re.I)), "anon": False,
-                                 "file": path, "line": line, "stmt": st, "schema": schema}
+                                 "file": path, "line": line, "stmt": st, "schema": schema, "revoked": set(),
+                                 "reads": {norm(b)[1] for b in FROM_REL.findall(st) if norm(b)[0] == "public"},
+                                 "scoped": bool(USER_SCOPED.search(fn_body(st))),
+                                 "param_default": bool(USER_SCOPED.search(st[:m.end()] + (balanced(st, m.end() - 1)[0] or "")))}
+            elif (m := REVOKE_FUNCTION.match(st)):
+                fn = norm(m.group(1))[1]
+                if fn in functions:
+                    functions[fn]["revoked"] |= {r.strip().strip('"').lower() for r in
+                                                 re.sub(r"\b(cascade|restrict)\b", "", m.group(2), flags=re.I).split(",")}
             elif (m := GRANT_FUNCTION.match(st)):
                 to = {r.strip().strip('"').lower() for r in re.sub(r"\bwith\s+grant\s+option\b", "", m.group(3), flags=re.I).split(",")}
                 if not to & {"anon", "public"}:
@@ -345,8 +374,10 @@ def analyze(files):
         out_tables.append({"name": t["name"], "rls_enabled": t["rls"], "policies": len(t["policies"]), "personal_columns": personal,
                            "file": t["file"], "line": t["line"]})
         if not t["rls"]:
-            find("PL-008", "critical" if personal else "high", t["name"], t["file"], t["line"], t["stmt"],
-                 "Anyone with the public key can read and change every row through the Supabase API.")
+            find("PL-008", "critical" if personal or t["vector"] else "high", t["name"], t["file"], t["line"], t["stmt"],
+                 "Anyone with the public key can read and change every row through the Supabase API." +
+                 (" It stores embeddings for AI search: every user's text is readable, and anyone can add a chunk that your"
+                  " AI then reads as context." if t["vector"] else ""))
             continue
         if not t["policies"]:
             find("PL-003", "low", t["name"], t["file"], t["line"], t["stmt"], "Nobody can read or write it through the API; the app may be broken.")
@@ -374,6 +405,22 @@ def analyze(files):
         if f["definer"] and (not f["search_path"] or f["anon"]):
             why = [w for w, on in (("no fixed search_path", not f["search_path"]), ("callable by anon", f["anon"])) if on]
             find("PL-006", "high" if f["anon"] else "medium", None, f["file"], f["line"], f["stmt"], f"Function {name}: " + " and ".join(why))
+    def per_user(t):  # rows belong to someone: an owner/tenant column, or a policy that scopes rows to the caller
+        return (any(MEMBER_USER_COL.match(c) or TENANT_COL.match(c) or OWNER_COL.match(c) for c in t["columns"])
+                or any(USER_SCOPED.search(" ".join(e for e in (p["using"], p["check"]) if e)) for p in t["policies"].values()))
+    vector_tables = {n for n, t in tables.items() if t["vector"] and per_user(t)}  # shared knowledge bases are public on purpose
+    for name, f in functions.items():
+        hit = sorted(f["reads"] & vector_tables)
+        if not f["definer"] or not hit or f["scoped"] or not VECTOR_OP.search(fn_body(f["stmt"])):
+            continue
+        callers = sorted({"anon", "authenticated"} - f["revoked"])
+        if not callers:
+            continue  # only the service role can call it
+        how = ("uses auth.uid() only as a parameter default, which the caller can replace with another user's id"
+               if f["param_default"] else "never checks auth.uid()")
+        detail = (f"Function {name} runs as its owner and searches {', '.join(hit)} (embeddings) but {how}, "
+                  f"so {' and '.join(callers)} callers can get other users' chunks; what the caller sends is the only scope")
+        find("PL-041", "critical" if "anon" in callers else "high", hit[0], f["file"], f["line"], f["stmt"], detail + ".")
     for name, v in views.items():
         if (v["invoker"] and not v["mat"]) or not v["roles"]:
             continue
