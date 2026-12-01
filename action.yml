@@ -1,0 +1,69 @@
+name: PatchLabs leak check
+description: Free static check for personal-data leaks in Supabase, Lovable, Bolt, Replit and Cursor apps (RLS, keys, views, storage).
+author: PatchLabs
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  path:
+    description: Repository folder to scan.
+    default: "."
+  fail-on:
+    description: Fail the step for a finding at or above this level (critical, high, medium, low, none).
+    default: high
+  offline:
+    description: Set to "true" to skip the OSV dependency lookup.
+    default: "false"
+  sarif:
+    description: Where to write the SARIF 2.1.0 file (for github/codeql-action/upload-sarif).
+    default: patchlabs.sarif
+  annotations:
+    description: Set to "false" to skip inline file annotations on the pull request.
+    default: "true"
+
+outputs:
+  findings:
+    description: Total number of findings.
+    value: ${{ steps.scan.outputs.findings }}
+  critical:
+    description: Number of critical findings.
+    value: ${{ steps.scan.outputs.critical }}
+  high:
+    description: Number of high findings.
+    value: ${{ steps.scan.outputs.high }}
+  sarif:
+    description: Path of the SARIF file.
+    value: ${{ inputs.sarif }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find Python
+      shell: bash
+      run: |
+        if command -v python3 >/dev/null; then echo "PL_PY=python3" >> "$GITHUB_ENV"; else echo "PL_PY=python" >> "$GITHUB_ENV"; fi
+    - name: Install patchlabs-cli
+      shell: bash
+      run: |
+        "$PL_PY" -m venv "$RUNNER_TEMP/patchlabs-venv"
+        "$RUNNER_TEMP/patchlabs-venv/bin/python" -m pip install --quiet --disable-pip-version-check "$GITHUB_ACTION_PATH"
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        PL_PATH: ${{ inputs.path }}
+        PL_FAIL_ON: ${{ inputs.fail-on }}
+        PL_OFFLINE: ${{ inputs.offline }}
+        PL_SARIF: ${{ inputs.sarif }}
+        PL_ANNOTATE: ${{ inputs.annotations }}
+      run: |
+        VENV="$RUNNER_TEMP/patchlabs-venv/bin"
+        ARGS=(scan "$PL_PATH" --json --sarif "$PL_SARIF" --fail-on "$PL_FAIL_ON")
+        if [ "$PL_OFFLINE" = "true" ]; then ARGS+=(--offline); fi
+        set +e
+        "$VENV/patchlabs" "${ARGS[@]}" > "$RUNNER_TEMP/patchlabs.json"
+        code=$?
+        set -e
+        "$VENV/python" "$GITHUB_ACTION_PATH/action/report.py" "$RUNNER_TEMP/patchlabs.json" "$PL_FAIL_ON" "$PL_ANNOTATE"
+        exit $code

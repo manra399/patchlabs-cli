@@ -114,6 +114,39 @@ only on a terminal. It is switched off when `NO_COLOR` is set to a non-empty val
 The table prints no evidence. The JSON output and the SARIF messages do include a short line of evidence, and
 keys, tokens and email addresses in it are masked. Masking is best effort, so check the output before you share it.
 
+## GitHub Action
+
+One step adds the check to any workflow. Findings show as annotations on the changed lines of a pull request, a table
+goes into the job summary, and the step fails at `fail-on` and above. No account and no token.
+
+```yaml
+name: patchlabs
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: manra399/patchlabs-cli@v0
+        with:
+          fail-on: high        # critical, high, medium, low or none
+```
+
+| Input | Default | Meaning |
+|---|---|---|
+| `path` | `.` | Folder to scan |
+| `fail-on` | `high` | Fail the step for a finding at or above this level |
+| `offline` | `false` | `true` skips the OSV dependency lookup |
+| `sarif` | `patchlabs.sarif` | Where the SARIF file is written |
+| `annotations` | `true` | `false` turns off the inline annotations |
+
+Outputs: `findings`, `critical`, `high`, `sarif`. The annotations and the summary carry the title, the fix and a link,
+not the evidence line, because anyone who can read the repository can read its Actions runs. To also send the
+findings to the Security tab, add `github/codeql-action/upload-sarif@v3` with `sarif_file: patchlabs.sarif` and
+`security-events: write`, as in the next section (private repositories need GitHub Advanced Security for that part).
+
 ## CI: GitHub code scanning
 
 This workflow runs the scan on every push and pull request, and uploads the SARIF file so the findings appear in the

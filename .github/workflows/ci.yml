@@ -1,0 +1,59 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04  # still ships Python 3.9 for setup-python
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Unit tests
+        run: python -m unittest -v
+      - name: Install and run the command
+        run: |
+          python -m pip install .
+          patchlabs --version
+          patchlabs scan tests/fixtures/rls/project --offline --fail-on none
+
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Action on the leaky fixture (fail-on none)
+        id: leaky
+        uses: ./
+        with:
+          path: tests/fixtures/rls/project
+          offline: "true"
+          fail-on: none
+      - name: Action fails the step at the default level
+        id: strict
+        continue-on-error: true
+        uses: ./
+        with:
+          path: tests/fixtures/rls/project
+          offline: "true"
+          sarif: strict.sarif
+          annotations: "false"
+      - name: Check outputs
+        env:
+          CRIT: ${{ steps.leaky.outputs.critical }}
+          TOTAL: ${{ steps.leaky.outputs.findings }}
+          STRICT: ${{ steps.strict.outcome }}
+        run: |
+          echo "critical=$CRIT findings=$TOTAL strict=$STRICT"
+          test "$CRIT" -ge 1
+          test "$STRICT" = "failure"
+          python3 -c "import json;d=json.load(open('patchlabs.sarif'));assert d['version']=='2.1.0' and d['runs'][0]['results']"
