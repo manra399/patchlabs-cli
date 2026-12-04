@@ -233,9 +233,10 @@ def analyze(files):
     """files: [(path, sql)] in migration order. Returns (tables, findings)."""
     tables, functions, buckets, findings, views = {}, {}, [], [], {}
 
-    def find(fid, severity, table, path, line, stmt, detail=None):
+    def find(fid, severity, table, path, line, stmt, detail=None, subject=None):
         findings.append({"id": fid, "title": TITLES[fid], "table": table, "file": path, "line": line, "severity": severity,
-                         "snippet": snippet(stmt), **({"detail": detail} if detail else {})})
+                         "snippet": snippet(stmt), **({"detail": detail} if detail else {}),
+                         **({"subject": subject} if subject else {})})
 
     for path, sql in files:
         for line, st in statements(sql):
@@ -372,6 +373,7 @@ def analyze(files):
     for t in tables.values():
         personal = [c for c in t["columns"] if PERSONAL.search(c)]
         out_tables.append({"name": t["name"], "rls_enabled": t["rls"], "policies": len(t["policies"]), "personal_columns": personal,
+                           "policy_names": sorted(t["policies"]),
                            "file": t["file"], "line": t["line"]})
         if not t["rls"]:
             find("PL-008", "critical" if personal or t["vector"] else "high", t["name"], t["file"], t["line"], t["stmt"],
@@ -381,7 +383,7 @@ def analyze(files):
             continue
         if not t["policies"]:
             find("PL-003", "low", t["name"], t["file"], t["line"], t["stmt"], "Nobody can read or write it through the API; the app may be broken.")
-        for p in t["policies"].values():
+        for pname, p in t["policies"].items():
             anon = bool(p["roles"] & {"anon", "public"})
             reads = p["cmd"] in ("select", "all")
             flagged = False
@@ -389,22 +391,22 @@ def analyze(files):
                 signed_in = bool(SIGNED_IN_ONLY.search(p["using"]))
                 wide = signed_in or not USER_SCOPED.search(p["using"])
                 if wide and anon and not signed_in and personal:
-                    find("PL-001", "critical", t["name"], p["file"], p["line"], p["stmt"], "Personal columns: " + ", ".join(personal))
+                    find("PL-001", "critical", t["name"], p["file"], p["line"], p["stmt"], "Personal columns: " + ", ".join(personal), subject=pname)
                     flagged = True
                 elif wide and (signed_in or "authenticated" in p["roles"]):
-                    find("PL-002", "high" if personal else "medium", t["name"], p["file"], p["line"], p["stmt"])
+                    find("PL-002", "high" if personal else "medium", t["name"], p["file"], p["line"], p["stmt"], subject=pname)
                     flagged = True
             if not flagged and (is_true(p["using"]) or is_true(p["check"])):
                 writes = p["cmd"] != "select"
                 find("PL-005", "high" if writes and anon else "medium" if writes else "low", t["name"], p["file"], p["line"], p["stmt"],
-                     "Anyone it applies to can " + ("change rows." if writes else "read every row."))
+                     "Anyone it applies to can " + ("change rows." if writes else "read every row."), subject=pname)
             if p["cmd"] == "update" and p["check"] is None:
                 find("PL-004", "medium", t["name"], p["file"], p["line"], p["stmt"],
-                     "Without WITH CHECK the USING rule decides what a row may be changed into.")
+                     "Without WITH CHECK the USING rule decides what a row may be changed into.", subject=pname)
     for name, f in functions.items():
         if f["definer"] and (not f["search_path"] or f["anon"]):
             why = [w for w, on in (("no fixed search_path", not f["search_path"]), ("callable by anon", f["anon"])) if on]
-            find("PL-006", "high" if f["anon"] else "medium", None, f["file"], f["line"], f["stmt"], f"Function {name}: " + " and ".join(why))
+            find("PL-006", "high" if f["anon"] else "medium", None, f["file"], f["line"], f["stmt"], f"Function {name}: " + " and ".join(why), subject=name)
     def per_user(t):  # rows belong to someone: an owner/tenant column, or a policy that scopes rows to the caller
         return (any(MEMBER_USER_COL.match(c) or TENANT_COL.match(c) or OWNER_COL.match(c) for c in t["columns"])
                 or any(USER_SCOPED.search(" ".join(e for e in (p["using"], p["check"]) if e)) for p in t["policies"].values()))
@@ -420,7 +422,7 @@ def analyze(files):
                if f["param_default"] else "never checks auth.uid()")
         detail = (f"Function {name} runs as its owner and searches {', '.join(hit)} (embeddings) but {how}, "
                   f"so {' and '.join(callers)} callers can get other users' chunks; what the caller sends is the only scope")
-        find("PL-041", "critical" if "anon" in callers else "high", hit[0], f["file"], f["line"], f["stmt"], detail + ".")
+        find("PL-041", "critical" if "anon" in callers else "high", hit[0], f["file"], f["line"], f["stmt"], detail + ".", subject=name)
     for name, v in views.items():
         if (v["invoker"] and not v["mat"]) or not v["roles"]:
             continue
@@ -439,7 +441,7 @@ def analyze(files):
         find("PL-014", sev, name, v["file"], v["line"], v["stmt"], detail + ".")
     team_joins(tables, functions, find)
     for name, path, line, st in buckets:
-        find("PL-007", "medium", None, path, line, st, f"Bucket {name or '(unnamed)'} serves its files to anyone with the link.")
+        find("PL-007", "medium", None, path, line, st, f"Bucket {name or '(unnamed)'} serves its files to anyone with the link.", subject=name)
     findings.sort(key=lambda x: (RANK[x["severity"]], x["id"], x["file"], x["line"]))
     return out_tables, findings
 

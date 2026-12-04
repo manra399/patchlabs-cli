@@ -66,6 +66,29 @@ for high, 15 for medium and 5 for low. An invalid or expired certificate is alwa
 makes one `https://` GET of the home page, and follows redirects on that request, up to five hops. It does not
 crawl, and it does not request any other path. A host that resolves to a private or local address is refused.
 
+### Tests you keep: `patchlabs pgtap`
+
+Turns the RLS read into a pgTAP test file for `supabase test db`:
+
+```
+patchlabs pgtap . -o supabase/tests/database/patchlabs_rls.test.sql
+supabase test db
+```
+
+- Every table in your migrations gets a test that row level security is on.
+- Every RLS finding that can be stated as a fact in the database catalog (PL-001, PL-002, PL-004, PL-005, PL-006,
+  PL-007, PL-008, PL-014, PL-041) gets a test that fails while the finding is open, passes once it is fixed, and fails
+  again if a later migration, or an AI agent rewriting your policies, reopens it. Tests are per table, not per policy
+  name, so renaming a leaky policy does not pass the test.
+- `--pin-policies` also fails when a table's policy names differ from the migrations (`policies_are`), to catch
+  policies changed in the dashboard. Regenerate after you add tables or policies.
+- Findings that need two signed-in users to show (PL-038) or that may be on purpose (PL-003) are listed at the top of
+  the file, not tested.
+
+The tests read the catalog (policies, grants, function settings, bucket flags). They do not sign in as two users. CI
+runs the generated file on Postgres 17 with pgTAP: on `tests/fixtures/pgtap/leaky` 8 of 12 tests fail, and after
+`tests/fixtures/pgtap/fix/fix.sql` all 12 pass (`tests/pgtap_db.sh`).
+
 ## Install
 
 Needs Python 3.9 or newer. There are no other dependencies.

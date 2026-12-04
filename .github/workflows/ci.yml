@@ -26,6 +26,14 @@ jobs:
           python -m pip install .
           patchlabs --version
           patchlabs scan tests/fixtures/rls/project --offline --fail-on none
+          patchlabs pgtap tests/fixtures/pgtap/leaky -o /tmp/patchlabs_rls.test.sql
+
+  pgtap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Generated pgTAP file on Postgres 17 + pgTAP (leaky fails as expected, fixed passes)
+        run: ./tests/pgtap_db.sh
 
   action:
     runs-on: ubuntu-latest
