@@ -1,4 +1,4 @@
-"""PL-023: known-vulnerable npm dependencies via the OSV API (https://osv.dev).
+"""PL-023: known-vulnerable dependencies via the OSV API (https://osv.dev): npm, PyPI, RubyGems, Go, Packagist, crates.io, Maven.
 
 Only package names and versions are sent to OSV. Network failures never raise: the caller gets
 stats "skipped: <reason>".
@@ -69,13 +69,20 @@ def vkey(v):
     return nums + (0, parts)
 
 
-def fixed_version(vuln, name, version):
+def _same(eco, a, b):
+    if eco == "PyPI":
+        norm = lambda x: re.sub(r"[-_.]+", "-", str(x)).lower()
+        return norm(a) == norm(b)
+    return a == b
+
+
+def fixed_version(vuln, name, version, ecosystem="npm"):
     """Lowest fixed version that covers the installed version, or None."""
     cur = vkey(version)
     candidates = []
     for aff in vuln.get("affected") or []:
         pkg = aff.get("package") or {}
-        if pkg.get("ecosystem", "").lower() != "npm" or pkg.get("name") != name:
+        if pkg.get("ecosystem", "").lower() != ecosystem.lower() or not _same(ecosystem, pkg.get("name"), name):
             continue
         for rng in aff.get("ranges") or []:
             if rng.get("type") not in ("SEMVER", "ECOSYSTEM"):
@@ -170,9 +177,10 @@ def _locate(text, name):
     """1-based line where a package first appears in a lockfile / package.json, or 1."""
     if not text:
         return 1
-    rx = re.compile(r"(?:^|[\s\"'/])" + re.escape(name) + r"(?:[\"'@:/]|$)")
+    rx = re.compile(r"(?:^|[\s\"'/])" + re.escape(name) + r"(?:[\"'@:/=\s(<>~!\[,]|$)", re.I)
+    low = name.lower()
     for i, ln in enumerate(text.splitlines(), 1):
-        if name in ln and rx.search(ln[:2000]):
+        if low in ln.lower() and rx.search(ln[:2000]):
             return i
     return 1
 
@@ -193,7 +201,7 @@ def check_dependencies(pkgs, sources, texts, deadline, offline=False):
                     raise Skip("time budget used up")
                 break
             chunk = queried[b:b + BATCH_SIZE]
-            resp = _request(BATCH_URL, {"queries": [{"package": {"name": p.name, "ecosystem": "npm"},
+            resp = _request(BATCH_URL, {"queries": [{"package": {"name": p.name, "ecosystem": getattr(p, "ecosystem", "npm")},
                                                      "version": p.version} for p in chunk]}, min(25.0, left))
             results = resp.get("results") if isinstance(resp, dict) else None
             if not isinstance(results, list):
@@ -247,7 +255,7 @@ def check_dependencies(pkgs, sources, texts, deadline, offline=False):
             s = severity_of(d)
             if s:
                 sevs.append(s)
-            fx = fixed_version(d, p.name, p.version)
+            fx = fixed_version(d, p.name, p.version, getattr(p, "ecosystem", "npm"))
             if fx:
                 fixes.append(fx)
             if not summary and d.get("summary"):
@@ -260,14 +268,15 @@ def check_dependencies(pkgs, sources, texts, deadline, offline=False):
         fix = (f"Upgrade {p.name} to {target} or later." if target else
                f"No fixed version found for {p.name}; check the advisory and consider replacing the package.")
         n = len(ids)
-        rel = sources.get(p.key(), "package.json")
+        eco = getattr(p, "ecosystem", "npm")
+        rel = sources.get(p.key(), "package.json" if eco == "npm" else "")
         kind = ("direct" if p.direct else "transitive") + (", dev only" if p.dev else "")
         ev = f"{p.name}@{p.version} ({kind})" + (f": {summary}" if summary else "") + (
             "" if sevs else " [severity not looked up]")
         findings.append(finding(
             "PL-023", sev, f"Dependency with a known vulnerability: {p.name} {p.version} "
                            f"({n} advisor{'y' if n == 1 else 'ies'})",
-            rel, _locate(texts.get(rel, ""), p.name), ev, fix, obj=f"npm:{p.name}@{p.version}", advisory=advisory,
+            rel, _locate(texts.get(rel, ""), p.name), ev, fix, obj=f"{eco}:{p.name}@{p.version}", advisory=advisory,
             proof="Matched against the OSV advisory database; not reproduced."))
     stats = {"status": "ok", "packages": len(pkgs), "queried": len(queried), "vulnerable_packages": len(hits),
              "advisories": len({v for ids in hits.values() for v in ids}), "details_fetched": len(details),

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+from . import polyglot
 
 SKIP_DIRS = {
     "node_modules", "dist", "build", ".git", "vendor", "vendors", "third_party", "third-party",
@@ -110,7 +111,7 @@ class Repo:
                 rel = f"{reld}/{name}" if reld else name
                 if os.path.islink(path):
                     continue
-                if name in LOCKFILES:
+                if name in LOCKFILES or polyglot.is_lockfile(name):
                     self._load_lock(path, rel)
                     continue
                 claude = reld.rsplit("/", 1)[-1] == ".claude" and name in ("settings.local.json", "settings.json")

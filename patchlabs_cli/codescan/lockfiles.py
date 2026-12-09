@@ -6,19 +6,21 @@ yarn.lock (classic and berry), bun.lock (JSONC text) and a package.json fallback
 import json
 import re
 
+from . import polyglot
+
 NAME_RE = re.compile(r"^(?:@[a-z0-9][\w.~-]{0,100}/)?[a-z0-9][\w.~-]{0,213}$", re.I)
 VERSION_RE = re.compile(r"^\d{1,9}\.\d{1,9}\.\d{1,9}(?:[-+][0-9A-Za-z.+-]{1,100})?$")
 LOCK_PRIORITY = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"]
 
 
 class Pkg:
-    __slots__ = ("name", "version", "direct", "dev")
+    __slots__ = ("name", "version", "direct", "dev", "ecosystem")
 
-    def __init__(self, name, version, direct=False, dev=False):
-        self.name, self.version, self.direct, self.dev = name, version, direct, dev
+    def __init__(self, name, version, direct=False, dev=False, ecosystem="npm"):
+        self.name, self.version, self.direct, self.dev, self.ecosystem = name, version, direct, dev, ecosystem
 
     def key(self):
-        return self.name, self.version
+        return (self.name, self.version) if self.ecosystem == "npm" else (self.ecosystem, self.name, self.version)
 
     def __repr__(self):
         return f"Pkg({self.name}@{self.version}{' direct' if self.direct else ''}{' dev' if self.dev else ''})"
@@ -267,7 +269,25 @@ def collect(lockfiles, package_jsons):
         base = rel.rsplit("/", 1)[-1]
         return rel.count("/"), LOCK_PRIORITY.index(base) if base in LOCK_PRIORITY else 9, rel
 
-    for rel in sorted(lockfiles, key=rank):
+    other = {}  # non-npm stacks (9 Dec 2026): Python, Ruby, Go, PHP, Rust, Java
+    for rel in sorted(lockfiles, key=lambda r: (r.count("/"), r)):
+        base = rel.rsplit("/", 1)[-1]
+        if base in PARSERS:
+            continue
+        eco = polyglot.ecosystem_of(base)
+        if not eco:
+            continue
+        try:
+            for name, ver, direct in polyglot.parse(base, lockfiles[rel]):
+                pkg = Pkg(name, ver, direct=direct, ecosystem=eco)
+                if pkg.key() in other:
+                    other[pkg.key()].direct = other[pkg.key()].direct or direct
+                    continue
+                other[pkg.key()] = pkg
+                sources[pkg.key()] = rel
+        except Exception as e:
+            errors.append(f"{rel}: {type(e).__name__}")
+    for rel in sorted((r for r in lockfiles if r.rsplit("/", 1)[-1] in PARSERS), key=rank):
         base = rel.rsplit("/", 1)[-1]
         try:
             entries = PARSERS[base](lockfiles[rel])
@@ -295,5 +315,5 @@ def collect(lockfiles, package_jsons):
                 if pkg.key() not in seen:
                     seen[pkg.key()] = pkg
                     sources[pkg.key()] = rel
-    pkgs = sorted(seen.values(), key=lambda p: (not p.direct, p.dev, p.name, p.version))
+    pkgs = sorted(list(seen.values()) + list(other.values()), key=lambda p: (not p.direct, p.dev, p.ecosystem, p.name, p.version))
     return pkgs, sources, errors

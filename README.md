@@ -22,7 +22,7 @@ versions only, skip it with `--offline`), and the requests to the site you give 
 | PL-020 | high | Admin email lists, or admin flags in browser code or browser storage | Admin check only in the browser |
 | PL-021 | high | Stripe, Lemon Squeezy or Paddle webhook that reads the body and does not check the signature | Payment webhook doesn't verify its signature |
 | PL-022 | high | Server code that uses the service role key and takes the user id from the request | Server route trusts a user id sent in the request |
-| PL-023 | critical to medium | npm dependency with a known advisory, from OSV | Dependency with a known vulnerability |
+| PL-023 | critical to medium | Dependency with a known advisory, from OSV: npm, Python (PyPI), Ruby (RubyGems), Go, PHP (Packagist), Rust (crates.io) and Java/Kotlin (Maven) | Dependency with a known vulnerability |
 | PL-024 | medium | HTML inserted from a value that is not a literal (`innerHTML`, `dangerouslySetInnerHTML`, `v-html`, `{@html}`) without sanitising | User content rendered as raw HTML |
 | PL-025 | critical, high, info | Firebase or Realtime Database rules that allow anyone, or any signed-in user, to read or write | Firebase rules allow anyone to read and write |
 | PL-026 | medium, info | Server code that allows any origin through CORS and also uses cookies or credentials | Any website can call a signed-in function (CORS reflects any origin) |
@@ -209,9 +209,11 @@ jobs:
   `anon` / `authenticated` roles or `storage.objects`. A plain Postgres schema for your own server is skipped.
 - It does not rebuild your database, and it does not run a copy of your app.
 - The hosted check at [patchlabs.dev](https://patchlabs.dev) rebuilds a copy of your database, tests who can read
-  what, and re-tests a fix. Fix and Watch are also there. They are paid, and they are not in this tool.
-- The dependency check covers npm only: `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`,
-  `bun.lock`, or exact versions in `package.json`.
+  what, and re-tests a fix. Fix and Watch are also there. They are free for up to 5 apps, and they are not in this tool.
+- The dependency check reads, without running any package manager: npm (`package-lock.json`, `npm-shrinkwrap.json`,
+  `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, or exact versions in `package.json`); Python (`requirements*.txt` `==` pins,
+  `poetry.lock`, `Pipfile.lock`, `uv.lock`); Ruby (`Gemfile.lock`); Go (`go.mod`); PHP (`composer.lock`); Rust
+  (`Cargo.lock`); Java/Kotlin (`gradle.lockfile`, and `pom.xml` versions written as literals, not `${properties}`).
 - Checks work file by file, with one level of relative imports. Auth in a helper with an unusual name can be missed,
   and a check can flag code that is protected in a file it does not read.
 - It is a static reader. It finds patterns. It does not prove a vulnerability and does not replace a review.
