@@ -15,7 +15,7 @@ import re
 
 from .common import finding
 
-GUIDE = "https://patchlabs.dev/learn/github-actions-secrets-pwn-request"
+GUIDE = "https://patchlabs.dev/findings/pl-044"
 
 TRIGGER_PRT = re.compile(r"^\s*(?:-\s*)?['\"]?(pull_request_target|workflow_run)['\"]?\s*:?\s*(?:#.*)?$|"
                          r"^\s*on\s*:\s*\[?[^#]*\b(pull_request_target|workflow_run)\b")
