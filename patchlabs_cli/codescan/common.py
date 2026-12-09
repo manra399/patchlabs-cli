@@ -115,7 +115,8 @@ class Repo:
                     self._load_lock(path, rel)
                     continue
                 claude = reld.rsplit("/", 1)[-1] == ".claude" and name in ("settings.local.json", "settings.json")
-                if (not _wanted(name) and not claude) or ".min." in name.lower():
+                workflow = ("/" + reld).endswith("/.github/workflows") and name.lower().endswith((".yml", ".yaml"))
+                if (not _wanted(name) and not claude and not workflow) or ".min." in name.lower():
                     if ".min." in name.lower():
                         self.stats["skipped_minified"] += 1
                     continue

@@ -4,12 +4,12 @@
     result = scan("/path/to/repo")   # {"findings": [...], "stats": {...}}
 
 Reads the repository as text only: never imports, executes or installs anything from it.
-Static checks: PL-009 (Claude Code settings files), PL-010 (backup), PL-017..PL-022, PL-024..PL-026, PL-037 (personal data in headers or AI prompts), PL-039 (passwords stored or looked up in plain text), PL-043 (API routes that read or change a record by id with no sign-in check). Dependency check: PL-023 via OSV.
+Static checks: PL-009 (Claude Code settings files), PL-010 (backup), PL-017..PL-022, PL-024..PL-026, PL-037 (personal data in headers or AI prompts), PL-039 (passwords stored or looked up in plain text), PL-043 (API routes that read or change a record by id with no sign-in check), PL-044 (GitHub Actions workflows that can hand secrets to a stranger). Dependency check: PL-023 via OSV.
 """
 import os
 import time
 
-from . import claude_settings, code_checks, lockfiles, osv, passwords, pii_flows, routes, server_checks
+from . import claude_settings, code_checks, lockfiles, osv, passwords, pii_flows, routes, server_checks, workflows
 from .common import MAX_PER_CHECK, SEVERITY_RANK, Repo
 
 __all__ = ["scan"]
@@ -28,6 +28,7 @@ CHECKS = [
     ("PL-037", pii_flows.check_pii_flows),
     ("PL-039", passwords.check_passwords),
     ("PL-043", routes.check_routes),
+    ("PL-044", workflows.check_workflows),
 ]
 
 
