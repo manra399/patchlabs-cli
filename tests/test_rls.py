@@ -322,3 +322,63 @@ class DefinerRiskTest(unittest.TestCase):
         [(sev, why)] = self.pl006(definer("helper", "", "void", "perform 1;", grant=False, search_path=False))
         self.assertEqual(sev, "medium")
         self.assertIn("no fixed search_path", why)
+
+
+class DefaultGrantTest(unittest.TestCase):
+    """Supabase grants EXECUTE on new public functions to anon by default: a definer function with no REVOKE from
+    both anon and public is callable logged out (shift 181, 10 Dec 2026)."""
+    MAKE_ADMIN = definer("make_admin", "p_id uuid", "void", "update public.profiles set is_admin = true where id = p_id;", grant=False)
+
+    def pl006(self, sql):
+        _, findings = rls.analyze([("supabase/migrations/1.sql", DEFINER_BASE + sql)])
+        return [(f["severity"], f.get("detail", "")) for f in findings if f["id"] == "PL-006"]
+
+    def test_no_grant_still_callable_by_anon(self):
+        [(sev, why)] = self.pl006(self.MAKE_ADMIN)
+        self.assertEqual(sev, "high")
+        self.assertIn("default grants", why)
+
+    def test_revoke_from_public_alone_leaves_anon(self):
+        [(sev, _)] = self.pl006(self.MAKE_ADMIN + "revoke execute on function public.make_admin(uuid) from public;\n")
+        self.assertEqual(sev, "high")
+
+    def test_revoke_from_public_and_anon_closes_it(self):
+        self.assertEqual(self.pl006(self.MAKE_ADMIN + "revoke execute on function public.make_admin(uuid) from public, anon;\n"), [])
+
+    def test_grant_then_revoke_closes_it(self):
+        sql = definer("make_admin", "p_id uuid", "void", "update public.profiles set is_admin = true where id = p_id;")
+        self.assertEqual(self.pl006(sql + "revoke all on function public.make_admin(uuid) from public, anon;\n"), [])
+
+    def test_revoke_list_and_all_functions_in_schema(self):
+        two = self.MAKE_ADMIN + definer("wipe", "p_id uuid", "void", "delete from public.lists where id = p_id;", grant=False)
+        self.assertEqual(self.pl006(two + "revoke execute on function public.make_admin(uuid), public.wipe(uuid) from public, anon;\n"), [])
+        self.assertEqual(self.pl006(two + "revoke execute on all functions in schema public from public, anon;\n"), [])
+
+    def test_revoke_in_do_loop_over_array(self):
+        sql = self.MAKE_ADMIN + ("do $$ declare f text; begin foreach f in array array['make_admin(uuid)'] loop "
+                                 "execute format('revoke execute on function public.%s from public, anon', f); end loop; end $$;\n")
+        self.assertEqual(self.pl006(sql), [])
+
+    def test_default_privileges_revoked_first(self):
+        sql = "alter default privileges in schema public revoke execute on functions from public, anon;\n" + self.MAKE_ADMIN
+        self.assertEqual(self.pl006(sql), [])
+
+    def test_trigger_and_caller_checked_functions_are_quiet(self):
+        trig = definer("on_signup", "", "trigger", "insert into public.contact_messages (body) values ('x'); return new;", grant=False)
+        mine = definer("bump_me", "", "void", "update public.profiles set views = views + 1 where id = auth.uid();", grant=False)
+        self.assertEqual(self.pl006(trig + mine), [])
+
+    def test_schema_qualified_helper_counts_as_caller_check(self):
+        sql = ("create function private.me() returns uuid language sql stable as $$ select auth.uid() $$;\n"
+               + definer("rename_me", "p_name text", "void", "update public.profiles set email = p_name where id = private.me();", grant=False))
+        self.assertEqual(self.pl006(sql), [])
+
+    def test_no_input_cleanup_job_is_medium(self):
+        [(sev, why)] = self.pl006(definer("purge_old", "", "void", "delete from public.contact_messages where body is null;", grant=False))
+        self.assertEqual(sev, "medium")
+        self.assertIn("pg_cron", why)
+
+    def test_yes_no_helper_is_low(self):
+        [(sev, _)] = self.pl006(definer("is_admin_id", "p_id uuid", "boolean",
+                                        "return exists (select 1 from public.contact_messages where id = p_id);", grant=False))
+        self.assertEqual(sev, "low")

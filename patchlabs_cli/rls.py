@@ -77,8 +77,16 @@ JOIN_GUARD = re.compile(r"\bselect\b|\bexists\b|invit|\brole\b|admin|owner", re.
 # ---- SQL scanning ------------------------------------------------------------------------------------------------
 
 VECTOR_TYPE = re.compile(r"^\s*(?:\"[^\"]+\"|[A-Za-z_][\w$]*)\s+(?:\w+\s*\.\s*)?(?:vector|halfvec|sparsevec)\b", re.I)
-REVOKE_FUNCTION = re.compile(rf"^revoke\s+(?:grant\s+option\s+for\s+)?(?:execute|all)(?:\s+privileges)?\s+on\s+function\s+({NAME})"
-                             r".*?\bfrom\s+(.*)$", F)
+DEFAULT_FN_PRIVS = re.compile(r"^alter\s+default\s+privileges\b(.*?)\b(grant|revoke)\s+(?:grant\s+option\s+for\s+)?(?:execute|all)(?:\s+privileges)?"
+                              r"\s+on\s+(?:functions|routines)\s+(?:to|from)\s+(.*)$", F)
+# Supabase's default privileges grant EXECUTE on every new function in public to anon and authenticated, and Postgres
+# grants it to PUBLIC, so a function is callable through /rest/v1/rpc unless a migration revokes it from both.
+DEFAULT_FN_EXEC = {"public", "anon", "authenticated"}
+REVOKE_FUNCTION = re.compile(r"^revoke\s+(?:grant\s+option\s+for\s+)?(?:execute|all)(?:\s+privileges)?\s+on\s+"
+                             r"(?:(?:function|routine)s?\s+(.*?)|all\s+(?:functions|routines)\s+in\s+schema\s+(.+?))\s+from\s+(.*)$", F)
+# DO $$ ... FOREACH f IN ARRAY ARRAY['fn(args)', ...] LOOP EXECUTE format('REVOKE EXECUTE ON FUNCTION public.%s FROM PUBLIC, anon', f)
+DO_PRIV = re.compile(r"\b(grant|revoke)\s+(?:execute|all)(?:\s+privileges)?\s+on\s+function\s+(?:(\w+)\.)?%[sI]\s+(?:to|from)\s+([\w\s,]+?)\s*'", re.I)
+FN_REF = re.compile(r'(?:"?(\w+)"?\s*\.\s*)?"?(\w+)"?\s*\(')
 VECTOR_OP = re.compile(r"<=>|<#>|<->|<\+>|<~>|<%>")  # pgvector distance operators: the function runs a similarity search
 OWNER_COL = re.compile(r"^(?:created_by|owner|author|author_id|creator_id|uploaded_by|tenant)$", re.I)
 # Alternatives start with different characters, so matching is linear (Python 3.9 has no possessive quantifiers).
@@ -291,13 +299,20 @@ def definer_risk(f, personal_tables, personal_cols=None):
     if not f["anon"]:
         return sev, why
     if returns in ("trigger", "event_trigger"):
+        if f.get("implicit"):
+            return sev, why  # callable only through default grants, and a trigger function cannot be called through the API
         return sev, why + ["granted to anon, but a trigger function cannot be called through the API"]
+    if f.get("implicit"):
+        why = why + ["callable by anon through Supabase's default grants: no migration revokes EXECUTE from anon and public"]
+    if f["scoped"] and f.get("implicit"):
+        return sev, why[:-1]  # checks the caller; policy helpers need the default grant to work
     if f["scoped"]:
         return sev, why + ["callable by anon, but it checks who the caller is (auth.uid(), a role or membership helper, or request settings)"]
-    if FN_DYNAMIC.search(body):
-        return "high", why + ["callable by anon and runs SQL built at run time (EXECUTE), past RLS: check no argument reaches it"]
     params = fn_params(f["stmt"])
-    secret = sorted(n for n in params if SECRET_PARAM.search(n) and re.search(rf"(?:=|<>|distinct\s+from)\s*(?:\w+\s*\(\s*)*{re.escape(n)}\b|\b{re.escape(n)}\b\s*(?:\)\s*)*(?:=|<>)", body, re.I))
+    if FN_DYNAMIC.search(body) and params:
+        return "high", why + ["callable by anon and runs SQL built at run time (EXECUTE), past RLS: check no argument reaches it"]
+    secret = sorted(n for n in params if SECRET_PARAM.search(n) and re.search(rf"(?:=|<>|distinct\s+from)\s*(?:\w+\s*\(\s*)*{re.escape(n)}\b|\b{re.escape(n)}\b\s*(?:\)\s*)*(?:=|<>)"
+                                                                       rf"|\b[\w.]*(?:check|verify|validate|assert|require)\w*\s*\([^;)]*\b{re.escape(n)}\b", body, re.I))
     changes = sorted({norm(a or b)[1] for a, b in FN_CHANGES.findall(body)})
     inserts = sorted({norm(t)[1] for t in FN_INSERTS.findall(body)})
     reads = sorted(f["reads"] & personal_tables)
@@ -306,6 +321,9 @@ def definer_risk(f, personal_tables, personal_cols=None):
                                 " safe only if that value is long, random, never listed and can be turned off"]
     if changes and not FN_DELETES.search(body) and counters_only(body):
         return "medium", why + [f"callable by anon and only bumps counters or timestamps in {', '.join(changes)}: anyone can inflate them"]
+    if not params and not reads and (changes or FN_DYNAMIC.search(body)):
+        return "medium", why + [f"callable by anon; takes no input and changes rows in {', '.join(changes) or 'tables named at run time'}, like a scheduled clean-up job:"
+                                " anyone can run it at will. Call it from pg_cron or the service role and revoke it from anon"]
     if changes:
         return "high", why + [f"callable by anon and changes or deletes rows in {', '.join(changes)} without checking the caller, past RLS"]
     if reads:
@@ -314,6 +332,9 @@ def definer_risk(f, personal_tables, personal_cols=None):
             return "high", why + [f"callable by anon and returns personal fields ({', '.join(out[:4])}) from {', '.join(reads)} without checking the caller, past RLS"]
         return "medium", why + [f"callable by anon and reads {', '.join(reads)} (personal columns) without checking the caller, but returns no personal"
                                 " field: it can still tell a stranger whether a record exists"]
+    if f.get("implicit") and returns in ("boolean", "bool") and not inserts:
+        return "low", why + ["returns only yes/no, so a stranger can only test guesses against it (role checks, 'is this free?');"
+                             " if no logged-out page calls it, revoke it from anon"]
     if inserts:
         return "medium", why + [f"callable by anon and adds rows to {', '.join(inserts)}: fine for a public form, but nothing limits who or how often"]
     return "medium", why + ["callable by anon without checking the caller: make sure it only returns data meant to be public"]
@@ -337,6 +358,12 @@ def returned_personal(st, head, body, returns, reads, personal_cols):
 def analyze(files):
     """files: [(path, sql)] in migration order. Returns (tables, findings)."""
     tables, functions, buckets, findings, views = {}, {}, [], [], {}
+    default_exec = {"public": set(DEFAULT_FN_EXEC)}
+    fn_defs = {}  # (schema, name) -> function; `functions` keys by bare name, preferring public
+
+    def revoke_fn(f, roles):
+        f["revoked"] |= roles
+        f["exec"] -= roles
 
     def find(fid, severity, table, path, line, stmt, detail=None, subject=None):
         findings.append({"id": fid, "title": TITLES[fid], "table": table, "file": path, "line": line, "severity": severity,
@@ -394,29 +421,67 @@ def analyze(files):
             elif (m := CREATE_FUNCTION.match(st)):
                 schema, fn = norm(m.group(1))
                 outside = outside_dollar(st)
-                functions[fn] = {"definer": bool(re.search(r"\bsecurity\s+definer\b", outside, re.I)),
+                prev = fn_defs.get((schema, fn))  # CREATE OR REPLACE keeps the function's existing grants
+                fdef = {"exec": set(prev["exec"]) if prev else set(default_exec.get(schema, set())),
+                                 "granted": bool(prev and prev["granted"]),
+                                 "unknown_acl": bool(prev and prev.get("unknown_acl")), "definer": bool(re.search(r"\bsecurity\s+definer\b", outside, re.I)),
                                  "search_path": bool(re.search(r"\bset\s+search_path\b", outside, re.I)), "anon": False,
                                  "file": path, "line": line, "stmt": st, "schema": schema, "revoked": set(),
                                  "reads": {norm(b)[1] for b in FROM_REL.findall(st) if norm(b)[0] == "public"},
                                  "scoped": bool(USER_SCOPED.search(fn_body(st))),
                                  "param_default": bool(USER_SCOPED.search(st[:m.end()] + (balanced(st, m.end() - 1)[0] or "")))}
+                fn_defs[(schema, fn)] = fdef
+                if fn not in functions or schema == "public" or functions[fn]["schema"] != "public":
+                    functions[fn] = fdef
             elif (m := REVOKE_FUNCTION.match(st)):
-                fn = norm(m.group(1))[1]
-                if fn in functions:
-                    functions[fn]["revoked"] |= {r.strip().strip('"').lower() for r in
-                                                 re.sub(r"\b(cascade|restrict)\b", "", m.group(2), flags=re.I).split(",")}
+                gone = {r.strip().strip('"').lower() for r in re.sub(r"\b(cascade|restrict)\b", "", m.group(3), flags=re.I).split(",")}
+                if m.group(2):
+                    schemas = {x.strip().strip('"').lower() for x in m.group(2).split(",")}
+                    targets = [f for f in fn_defs.values() if f["schema"] in schemas]
+                else:
+                    targets = [fn_defs.get(norm(nm.group(0))) for item in split_top(m.group(1))
+                               if (nm := re.match(NAME, item.strip()))]
+                for f in targets:
+                    if f:
+                        revoke_fn(f, gone)
+            elif re.match(r"do\b", st, re.I) and DO_PRIV.search(st):
+                # privileges changed in a loop: apply them to the names listed in ARRAY[...]; when the names come
+                # from a query we cannot read, a revoke from anon means the author locked functions down by hand
+                names = [q.split("(")[0].strip().strip('"').lower() for arr in re.findall(r"\barray\s*\[([^\]]*)\]", st, re.I)
+                         for q in re.findall(r"'([^']+)'", arr)]
+                for m in DO_PRIV.finditer(st):
+                    roles = {r.strip().lower() for r in m.group(3).split(",")}
+                    sch = (m.group(2) or "public").lower()
+                    if names:
+                        for q in names:
+                            sc, _, nm = q.rpartition(".")
+                            if (f := fn_defs.get((sc or sch, nm))):
+                                if m.group(1).lower() == "revoke":
+                                    revoke_fn(f, roles)
+                                else:
+                                    f["exec"] |= roles
+                                    if roles & {"anon", "public"}:
+                                        f["anon"] = f["granted"] = True
+                    elif m.group(1).lower() == "revoke" and "anon" in roles:
+                        for f in fn_defs.values():
+                            if f["schema"] == sch and not f["granted"]:
+                                f["unknown_acl"] = True
+            elif (m := DEFAULT_FN_PRIVS.match(st)):
+                sch = re.search(r"\bin\s+schema\s+(\w+)", m.group(1), re.I)
+                roles = {r.strip().strip('"').lower() for r in re.sub(r"\b(with\s+grant\s+option|cascade|restrict)\b", "", m.group(3), flags=re.I).split(",")}
+                for sc in ([sch.group(1).lower()] if sch else list(default_exec)):
+                    cur = default_exec.setdefault(sc, set())
+                    default_exec[sc] = (cur | roles) if m.group(2).lower() == "grant" else (cur - roles)
             elif (m := GRANT_FUNCTION.match(st)):
                 to = {r.strip().strip('"').lower() for r in re.sub(r"\bwith\s+grant\s+option\b", "", m.group(3), flags=re.I).split(",")}
-                if not to & {"anon", "public"}:
-                    continue
                 if m.group(1):
-                    fn = norm(m.group(1))[1]
-                    if fn in functions:
-                        functions[fn]["anon"] = True
+                    targets = [fn_defs[norm(m.group(1))]] if norm(m.group(1)) in fn_defs else []
                 else:
-                    for f in functions.values():
-                        if f["schema"] == m.group(2).lower():
-                            f["anon"] = True
+                    targets = [f for f in fn_defs.values() if f["schema"] == m.group(2).lower()]
+                for f in targets:
+                    f["exec"] |= to
+                    if to & {"anon", "public"}:
+                        f["anon"] = f["granted"] = True
             elif (m := CREATE_VIEW.match(st)):
                 schema, v = norm(m.group(2))
                 if schema != "public":
@@ -474,16 +539,20 @@ def analyze(files):
                 bid = re.search(r"\bid\s*=\s*'([^']*)'", m.group(2), re.I)
                 buckets.append((bid.group(1) if bid else None, path, line, st))
 
+    def refs_scoped(expr):
+        return any((fn_defs.get((sc.lower(), n.lower())) if sc else functions.get(n.lower()) or {}).get("scoped")
+                   for sc, n in FN_REF.findall(expr or "") if not sc or (sc.lower(), n.lower()) in fn_defs)
+
     # a helper function counts as scoping a policy when its body (or a helper it calls) checks the caller
     changed = True
     while changed:
         changed = False
-        for f in functions.values():
-            if not f["scoped"] and any(functions.get(c, {}).get("scoped") for c in fn_calls(fn_body(f["stmt"]))):
+        for f in fn_defs.values():
+            if not f["scoped"] and refs_scoped(fn_body(f["stmt"])):
                 f["scoped"] = changed = True
 
     def user_scoped(expr):
-        return bool(USER_SCOPED.search(expr) or any(functions.get(c, {}).get("scoped") for c in fn_calls(expr)))
+        return bool(USER_SCOPED.search(expr) or refs_scoped(expr))
 
     out_tables = []
     for t in tables.values():
@@ -522,9 +591,16 @@ def analyze(files):
     personal_cols = {n: [c for c in t["columns"] if PERSONAL.search(c)] for n, t in tables.items()}
     personal_cols = {n: c for n, c in personal_cols.items() if c}
     personal_tables = set(personal_cols)
-    for name, f in functions.items():
+    for f in fn_defs.values():
+        f["anon"] = bool(f["exec"] & {"anon", "public"}) and f["schema"] == "public"
+        f["implicit"] = f["anon"] and not f["granted"]
+        if f["implicit"] and f.get("unknown_acl"):
+            f["anon"] = f["implicit"] = False
+    for (_, name), f in fn_defs.items():
         if f["definer"] and (not f["search_path"] or f["anon"]):
             sev, why = definer_risk(f, personal_tables, personal_cols)
+            if not why:
+                continue
             find("PL-006", sev, None, f["file"], f["line"], f["stmt"], f"Function {name}: " + "; ".join(why), subject=name)
     def per_user(t):  # rows belong to someone: an owner/tenant column, or a policy that scopes rows to the caller
         return (any(MEMBER_USER_COL.match(c) or TENANT_COL.match(c) or OWNER_COL.match(c) for c in t["columns"])
