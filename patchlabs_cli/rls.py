@@ -241,6 +241,99 @@ def fn_body(st):
     return st
 
 
+FN_RETURNS = re.compile(r"\breturns\s+(?:setof\s+)?(\w+)", re.I)
+FN_CHANGES = re.compile(rf"\b(?:update\s+(?:only\s+)?({NAME})\s+set\b|delete\s+from\s+(?:only\s+)?({NAME}))", re.I)
+FN_DYNAMIC = re.compile(r"\bexecute\s+(?!format\s*\(\s*'[^']*'\s*\)\s*;)(?!')", re.I)
+SECRET_PARAM = re.compile(r"token|secret|key|nyckel|hash|check|passcode|code|invite|pin\b", re.I)
+
+
+def fn_params(st):
+    """Parameter names of a CREATE FUNCTION statement (lower case)."""
+    m = CREATE_FUNCTION.match(st)
+    if not m:
+        return []
+    inside = balanced(st, m.end() - 1)[0] or ""
+    names = []
+    for part in split_top(inside):
+        words = [w for w in re.split(r"\s+", part.strip()) if w and w.lower() not in ("in", "out", "inout", "variadic")]
+        if len(words) >= 2:
+            names.append(words[0].strip('"').lower())
+    return names
+
+
+FN_DELETES = re.compile(r"\bdelete\s+from\b", re.I)
+FN_UPDATE_SET = re.compile(r"\bupdate\s+(?:only\s+)?\S+\s+set\b(.*?)(?:\bwhere\b|\breturning\b|;|$)", re.I | re.S)
+COUNTER = re.compile(r"^\s*\"?(\w+)\"?\s*=\s*(?:(?:coalesce\s*\(\s*(?:\w+\.)?\1\s*,\s*0\s*\))|(?:\w+\.)?\1)\s*\+\s*\d+\s*$"
+                     r"|^\s*\"?\w+\"?\s*=\s*(?:now\s*\(\s*\)|current_timestamp|coalesce\s*\(\s*\w+\s*,\s*now\s*\(\s*\)\s*\))\s*$", re.I)
+
+
+def counters_only(body):
+    """True when every UPDATE in the body only adds to a counter or stamps a time (views = views + 1, last_seen = now())."""
+    sets = FN_UPDATE_SET.findall(body)
+    return bool(sets) and all(COUNTER.match(a) for st in sets for a in split_top(st))
+
+
+FN_INSERTS = re.compile(rf"\binsert\s+into\s+({NAME})", re.I)
+
+
+def definer_risk(f, personal_tables, personal_cols=None):
+    """Severity and reasons for a SECURITY DEFINER function that has no fixed search_path or is granted to anon.
+    Granted to anon it runs as its owner and skips RLS for anyone with the public key, so what it does decides the risk:
+    changing or deleting rows, or reading a table with personal columns, without checking the caller is high;
+    adding rows only (a contact form, a sign-up) or reading other data is medium; a function that checks the caller
+    (auth.uid() and friends, or a helper that does) is low; a trigger function cannot be called through the API at all."""
+    head = outside_dollar(f["stmt"])
+    returns = (FN_RETURNS.search(head) or FN_RETURNS.search(f["stmt"]))
+    returns = returns.group(1).lower() if returns else ""
+    body = fn_body(f["stmt"])
+    why = ["no fixed search_path"] if not f["search_path"] else []
+    sev = "medium" if not f["search_path"] else "low"
+    if not f["anon"]:
+        return sev, why
+    if returns in ("trigger", "event_trigger"):
+        return sev, why + ["granted to anon, but a trigger function cannot be called through the API"]
+    if f["scoped"]:
+        return sev, why + ["callable by anon, but it checks who the caller is (auth.uid(), a role or membership helper, or request settings)"]
+    if FN_DYNAMIC.search(body):
+        return "high", why + ["callable by anon and runs SQL built at run time (EXECUTE), past RLS: check no argument reaches it"]
+    params = fn_params(f["stmt"])
+    secret = sorted(n for n in params if SECRET_PARAM.search(n) and re.search(rf"(?:=|<>|distinct\s+from)\s*(?:\w+\s*\(\s*)*{re.escape(n)}\b|\b{re.escape(n)}\b\s*(?:\)\s*)*(?:=|<>)", body, re.I))
+    changes = sorted({norm(a or b)[1] for a, b in FN_CHANGES.findall(body)})
+    inserts = sorted({norm(t)[1] for t in FN_INSERTS.findall(body)})
+    reads = sorted(f["reads"] & personal_tables)
+    if secret and (changes or reads):
+        return "medium", why + [f"callable by anon; it finds rows by a secret the caller passes in ({', '.join(secret)}), the 'anyone with the link' pattern:"
+                                " safe only if that value is long, random, never listed and can be turned off"]
+    if changes and not FN_DELETES.search(body) and counters_only(body):
+        return "medium", why + [f"callable by anon and only bumps counters or timestamps in {', '.join(changes)}: anyone can inflate them"]
+    if changes:
+        return "high", why + [f"callable by anon and changes or deletes rows in {', '.join(changes)} without checking the caller, past RLS"]
+    if reads:
+        out = returned_personal(f["stmt"], head, body, returns, reads, personal_cols or {})
+        if out:
+            return "high", why + [f"callable by anon and returns personal fields ({', '.join(out[:4])}) from {', '.join(reads)} without checking the caller, past RLS"]
+        return "medium", why + [f"callable by anon and reads {', '.join(reads)} (personal columns) without checking the caller, but returns no personal"
+                                " field: it can still tell a stranger whether a record exists"]
+    if inserts:
+        return "medium", why + [f"callable by anon and adds rows to {', '.join(inserts)}: fine for a public form, but nothing limits who or how often"]
+    return "medium", why + ["callable by anon without checking the caller: make sure it only returns data meant to be public"]
+
+
+def returned_personal(st, head, body, returns, reads, personal_cols):
+    """Personal-looking fields the function hands back: columns of RETURNS TABLE(...), every personal column of a
+    returned row type, or personal columns of the tables it reads that its body selects (json/record returns)."""
+    if returns == "table":
+        m = re.search(r"\breturns\s+table\s*\(", head, re.I) or re.search(r"\breturns\s+table\s*\(", st, re.I)
+        src = head if re.search(r"\breturns\s+table\s*\(", head, re.I) else st
+        cols = [w.split()[0].strip('"').lower() for w in split_top(balanced(src, m.end() - 1)[0] or "") if w.strip()] if m else []
+        return [c for c in cols if PERSONAL.search(c)]
+    if returns in personal_cols:
+        return personal_cols[returns]
+    if returns in ("boolean", "bool", "int", "integer", "bigint", "smallint", "numeric", "uuid", "void", "date", "timestamptz"):
+        return []
+    return sorted({c for t in reads for c in personal_cols.get(t, []) if re.search(rf"\b{re.escape(c)}\b", body, re.I)})
+
+
 def analyze(files):
     """files: [(path, sql)] in migration order. Returns (tables, findings)."""
     tables, functions, buckets, findings, views = {}, {}, [], [], {}
@@ -426,10 +519,13 @@ def analyze(files):
             if p["cmd"] == "update" and p["check"] is None:
                 find("PL-004", "medium", t["name"], p["file"], p["line"], p["stmt"],
                      "Without WITH CHECK the USING rule decides what a row may be changed into.", subject=pname)
+    personal_cols = {n: [c for c in t["columns"] if PERSONAL.search(c)] for n, t in tables.items()}
+    personal_cols = {n: c for n, c in personal_cols.items() if c}
+    personal_tables = set(personal_cols)
     for name, f in functions.items():
         if f["definer"] and (not f["search_path"] or f["anon"]):
-            why = [w for w, on in (("no fixed search_path", not f["search_path"]), ("callable by anon", f["anon"])) if on]
-            find("PL-006", "high" if f["anon"] else "medium", None, f["file"], f["line"], f["stmt"], f"Function {name}: " + " and ".join(why), subject=name)
+            sev, why = definer_risk(f, personal_tables, personal_cols)
+            find("PL-006", sev, None, f["file"], f["line"], f["stmt"], f"Function {name}: " + "; ".join(why), subject=name)
     def per_user(t):  # rows belong to someone: an owner/tenant column, or a policy that scopes rows to the caller
         return (any(MEMBER_USER_COL.match(c) or TENANT_COL.match(c) or OWNER_COL.match(c) for c in t["columns"])
                 or any(USER_SCOPED.search(" ".join(e for e in (p["using"], p["check"]) if e)) for p in t["policies"].values()))

@@ -249,3 +249,76 @@ class SupabaseOnlyTest(unittest.TestCase):
         groups = sqlfiles.group([("db/schema.sql", plain), ("app/db/init.sql", supa), ("supabase/migrations/1.sql", plain)])
         paths = [p for files in groups.values() for p, _ in files]
         self.assertEqual(sorted(paths), ["app/db/init.sql", "supabase/migrations/1.sql"])
+
+
+DEFINER_BASE = """
+create table public.profiles (id uuid primary key, email text, phone text, views int, is_admin boolean);
+create table public.contact_messages (id uuid primary key default gen_random_uuid(), body text);
+create table public.lists (id uuid primary key, share_token text, owner_email text);
+alter table public.profiles enable row level security;
+alter table public.contact_messages enable row level security;
+alter table public.lists enable row level security;
+"""
+
+
+def definer(name, sig, returns, body, grant=True, search_path=True):
+    return (f"create or replace function public.{name}({sig}) returns {returns} language plpgsql security definer"
+            + (" set search_path = ''" if search_path else "") + f" as $$ begin {body} end $$;\n"
+            + (f"grant execute on function public.{name} to anon, authenticated;\n" if grant else ""))
+
+
+class DefinerRiskTest(unittest.TestCase):
+    """PL-006 grades a SECURITY DEFINER function granted to anon by what it does (shift 180, 10 Dec 2026)."""
+
+    def pl006(self, sql):
+        _, findings = rls.analyze([("supabase/migrations/1.sql", DEFINER_BASE + sql)])
+        return [(f["severity"], f.get("detail", "")) for f in findings if f["id"] == "PL-006"]
+
+    def test_changes_rows_without_caller_check_is_high(self):
+        [(sev, why)] = self.pl006(definer("make_admin", "p_id uuid", "void", "update public.profiles set is_admin = true where id = p_id;"))
+        self.assertEqual(sev, "high")
+        self.assertIn("changes or deletes rows in profiles", why)
+
+    def test_returns_personal_fields_is_high(self):
+        [(sev, why)] = self.pl006(definer("find_user", "p_phone text", "table(id uuid, email text)",
+                                          "return query select id, email from public.profiles where phone = p_phone;"))
+        self.assertEqual(sev, "high")
+        self.assertIn("email", why)
+
+    def test_existence_check_on_personal_table_is_medium(self):
+        [(sev, _)] = self.pl006(definer("email_taken", "p_email text", "boolean",
+                                        "return exists (select 1 from public.profiles where email = p_email);"))
+        self.assertEqual(sev, "medium")
+
+    def test_secret_link_lookup_is_medium(self):
+        [(sev, why)] = self.pl006(definer("open_list", "p_token text", "table(owner_email text)",
+                                          "return query select owner_email from public.lists where share_token = p_token;"))
+        self.assertEqual(sev, "medium")
+        self.assertIn("p_token", why)
+
+    def test_insert_only_form_is_medium(self):
+        [(sev, why)] = self.pl006(definer("submit_contact", "p_body text", "void", "insert into public.contact_messages (body) values (p_body);"))
+        self.assertEqual(sev, "medium")
+        self.assertIn("adds rows to contact_messages", why)
+
+    def test_counter_bump_is_medium(self):
+        [(sev, _)] = self.pl006(definer("bump", "p_id uuid", "void", "update public.profiles set views = views + 1 where id = p_id;"))
+        self.assertEqual(sev, "medium")
+
+    def test_checks_caller_is_low(self):
+        [(sev, _)] = self.pl006(definer("my_email", "", "text", "return (select email from public.profiles where id = auth.uid());"))
+        self.assertEqual(sev, "low")
+
+    def test_trigger_function_is_low(self):
+        [(sev, why)] = self.pl006(definer("on_signup", "", "trigger", "insert into public.profiles (id) values (new.id); return new;"))
+        self.assertEqual(sev, "low")
+        self.assertIn("trigger", why)
+
+    def test_dynamic_sql_is_high(self):
+        [(sev, _)] = self.pl006(definer("run", "q text", "bigint", "declare n bigint; begin execute q into n; return n;"))
+        self.assertEqual(sev, "high")
+
+    def test_no_search_path_not_granted_stays_medium(self):
+        [(sev, why)] = self.pl006(definer("helper", "", "void", "perform 1;", grant=False, search_path=False))
+        self.assertEqual(sev, "medium")
+        self.assertIn("no fixed search_path", why)
