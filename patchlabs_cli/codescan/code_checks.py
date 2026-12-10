@@ -3,7 +3,7 @@ gates, PL-024 raw HTML, PL-025 Firebase rules, PL-010 secrets in client code."""
 import datetime
 import re
 
-from .common import (finding, is_client, is_comment, is_server, is_test, jwt_role)
+from .common import (finding, is_client, is_comment, is_server, is_tanstack_server, is_test, jwt_role)
 
 # ---------------------------------------------------------------- PL-019
 
@@ -253,6 +253,19 @@ PLACEHOLDER = re.compile(r"^(?:['\"]?)(?:|your[_-].*|<.*>|x{3,}.*|changeme|todo|
                          re.I)
 
 
+_PROSE_STR = re.compile(r"(['\"`])(?:(?!\1).)*\s(?:(?!\1).)*\1")
+_SERVER_ENV = re.compile(r"\b(?:process\.env|Deno\.env|readNodeEnv)\b|\bYOUR_[A-Z_]*KEY")
+_JSX_TEXT = re.compile(r">[^<>{}]*<")
+
+
+def _code_only(ln, framework=None):
+    """The line without prose: strings with spaces, JSX text, and server-only env reads (process.env is never
+    bundled by name; only VITE_/NEXT_PUBLIC_ names are, which PUBLIC_ENV_SECRET catches)."""
+    if framework != "next" and _SERVER_ENV.search(ln):   # a Next "use client" file naming it is kept: intent
+        return ""
+    return _JSX_TEXT.sub("><", _PROSE_STR.sub("''", ln))
+
+
 def check_client_secrets(repo):
     out = []
     fix_svc = ("Remove the service role key from browser code and rotate it in Supabase now; use it only in edge "
@@ -274,6 +287,8 @@ def check_client_secrets(repo):
             continue
         if not is_client(f, repo.framework):
             continue
+        # a createServerFn handler may read the service key by name: only a literal key in such a file is a leak
+        server_fn = repo.framework == "tanstack-start" and is_tanstack_server(f)
         for i, ln in enumerate(f.lines, 1):
             if is_comment(ln):
                 continue
@@ -285,7 +300,7 @@ def check_client_secrets(repo):
             if not hit and (STRIPE_LIVE.search(ln) or SB_SECRET.search(ln)):
                 hit = ("critical", "Secret API key in client code",
                        "Remove the key from browser code, rotate it, and call the API from an edge function.")
-            if not hit and SERVICE_IDENT.search(ln):
+            if not hit and not server_fn and SERVICE_IDENT.search(_code_only(ln, repo.framework)):
                 hit = ("critical", "Service role key referenced in client code", fix_svc)
             if not hit:
                 m = PUBLIC_ENV_SECRET.search(ln)

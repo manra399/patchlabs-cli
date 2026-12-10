@@ -214,11 +214,23 @@ def snippet(stmt):
     return s if len(s) <= 240 else s[:237] + "..."
 
 
+def is_false(expr):
+    return expr is not None and re.sub(r"[\s()]", "", expr).lower() in ("false", "1=0", "'f'", "false::boolean")
+
+
 def is_true(expr):
     return expr is not None and re.sub(r"[\s()]", "", expr).lower() in ("true", "1=1", "'t'", "true::boolean")
 
 
 # ---- analysis ----------------------------------------------------------------------------------------------------
+
+FN_CALL = re.compile(r'(?:"?\w+"?\s*\.\s*)?"?(\w+)"?\s*\(')
+
+
+def fn_calls(expr):
+    """Names (lower case, schema dropped) of the functions an expression calls."""
+    return {m.group(1).lower() for m in FN_CALL.finditer(expr or "")}
+
 
 def fn_body(st):
     """The function body: the first dollar-quoted block, or the first 'as' string literal; whole statement if neither."""
@@ -369,6 +381,17 @@ def analyze(files):
                 bid = re.search(r"\bid\s*=\s*'([^']*)'", m.group(2), re.I)
                 buckets.append((bid.group(1) if bid else None, path, line, st))
 
+    # a helper function counts as scoping a policy when its body (or a helper it calls) checks the caller
+    changed = True
+    while changed:
+        changed = False
+        for f in functions.values():
+            if not f["scoped"] and any(functions.get(c, {}).get("scoped") for c in fn_calls(fn_body(f["stmt"]))):
+                f["scoped"] = changed = True
+
+    def user_scoped(expr):
+        return bool(USER_SCOPED.search(expr) or any(functions.get(c, {}).get("scoped") for c in fn_calls(expr)))
+
     out_tables = []
     for t in tables.values():
         personal = [c for c in t["columns"] if PERSONAL.search(c)]
@@ -387,9 +410,9 @@ def analyze(files):
             anon = bool(p["roles"] & {"anon", "public"})
             reads = p["cmd"] in ("select", "all")
             flagged = False
-            if reads and p["using"] is not None:
+            if reads and p["using"] is not None and not is_false(p["using"]):
                 signed_in = bool(SIGNED_IN_ONLY.search(p["using"]))
-                wide = signed_in or not USER_SCOPED.search(p["using"])
+                wide = signed_in or not user_scoped(p["using"])
                 if wide and anon and not signed_in and personal:
                     find("PL-001", "critical", t["name"], p["file"], p["line"], p["stmt"], "Personal columns: " + ", ".join(personal), subject=pname)
                     flagged = True

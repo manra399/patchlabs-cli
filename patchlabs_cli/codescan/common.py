@@ -179,6 +179,8 @@ class Repo:
                 pass
         if "next" in deps:
             return "next"
+        if "@tanstack/react-start" in deps or "@tanstack/solid-start" in deps:
+            return "tanstack-start"
         if "vite" in deps:
             return "vite"
         if "react-scripts" in deps:
@@ -207,7 +209,12 @@ class Repo:
 _SERVER_ANY = re.compile(r"/(?:supabase/functions|netlify/functions|app/api|pages/api|src/server|"
                          r"server/api|server/routes)/")
 _SERVER_TOP = re.compile(r"^/(?:api|server|functions|backend|edge-functions|lambda|lambdas)/")
-_SERVER_FILE = re.compile(r"(?:/route\.[cm]?[jt]s|^/(?:server|middleware|worker)\.[cm]?[jt]s)$")
+_SERVER_FILE = re.compile(r"(?:/route\.[cm]?[jt]s|^/(?:src/)?(?:server|middleware|worker)\.[cm]?[jt]s|"
+                          r"\.server\.[cm]?[jt]sx?)$")
+# TanStack Start (Lovable's template since late 2026): src/routes/api/** are server routes, *.server.ts and
+# src/server/** never reach the browser (the bundler refuses to import them there).
+_TSS_SERVER = re.compile(r"(?:^|/)(?:src/routes/api|src/server)/|(?:^|/)\.server/")
+_TSS_MARK = re.compile(r"\bcreateServer(?:Fn|OnlyFn|FileRoute)\s*\(|@tanstack/react-start/server")
 _TEST_PATH = re.compile(r"(?:/(?:__tests__|tests?|e2e|cypress|playwright|__mocks__|fixtures|stories)/|"
                         r"\.(?:test|spec|stories|e2e)\.[a-z]+$)")
 _CLIENT_SEG = re.compile(r"(?:^|/)(?:src|client|frontend|web|public)/")
@@ -229,9 +236,17 @@ def is_edge_function(rel):
     return ("/" + rel).find("/supabase/functions/") != -1
 
 
+def is_tanstack_server(f):
+    """True for a TanStack Start file whose code runs on the server (server route, *.server.ts, or a file built
+    around createServerFn, whose handler bodies the compiler strips from the browser bundle)."""
+    return bool(_TSS_SERVER.search(f.rel) or _TSS_MARK.search(f.text))
+
+
 def is_client(f, framework):
     rel = f.rel
     if is_server(rel) or is_test(rel) or _SUPABASE_DIR.search(rel):
+        return False
+    if framework == "tanstack-start" and _TSS_SERVER.search(rel):
         return False
     if framework == "next":
         if _USE_CLIENT.search(f.head):

@@ -25,6 +25,26 @@ create policy "team read" on public.teams for select to authenticated
 """
 
 CASES = {
+    "helper_function_checks_caller": ("""
+create table public.customers (id uuid primary key, team_id uuid, email text);
+alter table public.customers enable row level security;
+create function private.is_team_member(t uuid) returns boolean language sql stable security definer set search_path = ''
+  as $$ select exists (select 1 from public.team_members where team_id = t and user_id = (select auth.uid())) $$;
+create function public.is_admin() returns boolean language sql stable as $$ select private.is_team_member(null) $$;
+create policy "team reads" on public.customers for select to authenticated using (private.is_team_member(team_id));
+create policy "admins all" on public.customers for all to authenticated using (public.is_admin()) with check (public.is_admin());
+""", []),
+    "deny_all_policy_is_not_a_leak": ("""
+create table public.login_attempts (id uuid primary key, email text, ip_address text);
+alter table public.login_attempts enable row level security;
+create policy "no client access" on public.login_attempts for all to anon, authenticated using (false) with check (false);
+""", []),
+    "helper_function_ignores_caller": ("""
+create table public.customers (id uuid primary key, team_id uuid, email text);
+alter table public.customers enable row level security;
+create function public.is_open(t uuid) returns boolean language sql stable as $$ select true $$;
+create policy "open reads" on public.customers for select to authenticated using (public.is_open(team_id));
+""", [("PL-002", "high")]),
     "rls_enabled_no_policy": ("""
 create table public.notes (id uuid primary key, body text, user_id uuid);
 alter table public.notes enable row level security;

@@ -142,6 +142,11 @@ class TestPL010(unittest.TestCase):
     def test_near_miss_anon_publishable_server_example_tests(self):
         self.assertEqual(hits("pl010_fp", "PL-010"), [])
 
+    def test_tanstack_start_server_files(self):
+        # Lovable's TanStack Start template: client.server.ts, src/routes/api and createServerFn handlers run on
+        # the server; a component that names the key is still browser code
+        self.assertEqual(hits("pl010_tss", "PL-010"), [("src/components/Admin.tsx", 1, "critical")])
+
 
 if __name__ == "__main__":
     unittest.main()
