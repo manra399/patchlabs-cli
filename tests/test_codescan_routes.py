@@ -72,8 +72,19 @@ class T(unittest.TestCase):
                  "ctl.js": "exports.getItem = () => (req, res) => {\n  Item.findAll({ where: { id: req.params.id } }).then(r => res.send(r));\n};\nexports.getMine = (req, res) => Mine.findByPk(req.params.id).then(r => res.send(r));\n"}
         self.assertEqual(scan(files), [("ctl.js", "high")])
 
+    def test_fastapi_admin_dependency(self):
+        # found on 10 Dec in a sample of public Emergent repos: `_admin=Depends(require_admin)` was flagged
+        src = ('from fastapi import APIRouter, Depends\nrouter = APIRouter()\n\n@router.delete("/events/{id}")\n'
+               'async def delete_event(id: str, _admin=Depends(require_admin)):\n    return await db.events.delete_one({"id": id})\n')
+        self.assertEqual(scan({"backend/routes.py": src}), [])
+        guarded = FASTAPI.replace("router = APIRouter()", "router = APIRouter(prefix='/x', dependencies=[Depends(verify_api_key)])")
+        self.assertEqual(scan({"app/routes.py": guarded}), [])
+        unguarded = FASTAPI.replace("router = APIRouter()", "router = APIRouter(dependencies=[Depends(get_db)])")
+        self.assertEqual(scan({"app/routes.py": unguarded}), [("app/routes.py", "high")])
+
     def test_webhook_and_public_paths_skipped(self):
         self.assertEqual(scan({"app/api/webhooks/[id]/route.ts": NEXT_BAD}), [])
+        self.assertEqual(scan({"app/.well-known/thing/[id]/route.ts": NEXT_BAD}), [])
 
 
 if __name__ == "__main__":

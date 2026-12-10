@@ -29,7 +29,7 @@ AUTH = re.compile(
     r"getServerSession|getSession|auth\s*\(\s*\)|currentUser|getUser\b|getAuth\(|requireAuth|requireUser|"
     r"withAuth|isAuthenticated|ensureAuth|authenticate|authorize|verifyToken|verifyIdToken|jwt\.verify|"
     r"jwtVerify|clerk|getToken\(|req\.user|request\.user|ctx\.user|c\.get\(\s*['\"]user|session\.user|"
-    r"supabase\.auth\.getUser|auth\.uid|req\.auth|request\.auth|\bauth\s*\.\s*(?:required|optional|check|verify|protect)|passport\.|protect(?:ed)?\b|login_required|Depends\(\s*\w*(?:user|auth|token)|"
+    r"supabase\.auth\.getUser|auth\.uid|req\.auth|request\.auth|\bauth\s*\.\s*(?:required|optional|check|verify|protect)|passport\.|protect(?:ed)?\b|login_required|(?:Depends|Security)\(\s*[\w.]*(?:user|auth|token|admin|login|session|verify|role|permission|owner|staff|superuser|api_key|apikey)|"
     r"current_user|get_current_user|jwt_required|permission_classes|IsAuthenticated|@require|middleware\s*:\s*\[",
     re.I)
 MIDDLEWARE_AUTH = re.compile(r"\bauth\b|clerkMiddleware|authMiddleware|NextAuth|next-auth|getToken|jwt|session|supabase\.auth|"
@@ -40,7 +40,7 @@ EXPRESS_START = re.compile(r"^\s*(?:app|router|api|server|r|routes|fastify|hono)
 EXPRESS_HEAD = re.compile(r"\.\s*(get|post|put|patch|delete)\s*\(\s*['\"`]([^'\"`]+)['\"`]\s*,(.*?)(?:async\s*)?(?:\(\s*req|function|\(\s*\{|\(\s*c\b|\w+\s*=>)", re.I | re.S)
 PY_ROUTE = re.compile(r"^\s*@(?:app|router|api|bp|blueprint)\s*\.\s*(get|post|put|patch|delete|route)\s*\(\s*['\"]([^'\"]+)['\"](.*)$", re.I)
 PATH_ID = re.compile(r":\w*id\b|\{\w*id\w*\}|<(?:\w+:)?\w*id\w*>|\[\w*id\w*\]", re.I)
-SKIP_PATH = re.compile(r"/(?:public|webhooks?|health|status|og|sitemap|robots|auth|login|signup|callback|cron)\b", re.I)
+SKIP_PATH = re.compile(r"\.well-known/|/(?:public|webhooks?|health|status|og|sitemap|robots|auth|login|signup|callback|cron)\b", re.I)
 
 FIX = ("Check who is signed in at the top of the handler (for example getServerSession / auth() / "
        "Depends(get_current_user)), return 401 if nobody is, and filter the query by the owner as well as the id "
@@ -168,6 +168,10 @@ def check_routes(repo):
                 if hit:
                     out.append(hit)
         elif f.ext == ".py":
+            # FastAPI: APIRouter(dependencies=[Depends(require_admin)]) guards every route on that router
+            deps = re.findall(r"APIRouter\([^)]*?dependencies\s*=\s*\[([^\]]*)\]", f.text, re.S)
+            if any(AUTH.search(d) for d in deps):
+                continue
             starts = [i for i, l in enumerate(lines) if PY_ROUTE.search(l)]
             for s, block in _blocks(lines, starts):
                 m = PY_ROUTE.search(block[0])
