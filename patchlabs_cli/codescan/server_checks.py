@@ -1,20 +1,23 @@
-"""Server-side checks: Supabase config.toml (PL-017, PL-018) and edge functions / API routes
+"""Server-side checks: Supabase config.toml / config.jsonc / config.json (PL-017, PL-018) and edge functions / API routes
 (PL-021 webhooks, PL-022 trusted user ids, PL-026 CORS)."""
 import posixpath
 import re
 
 from .common import finding, is_comment, is_edge_function, is_server, is_test
 
-SERVICE_RE = re.compile(r"SERVICE_ROLE|service_role|SUPABASE_SECRET_KEY|sb_secret_")
+SERVICE_RE = re.compile(r"SERVICE_ROLE|service_role|SUPABASE_SECRET_KEY|sb_secret_|\bsupabaseAdmin\b")
 # Signs that the code checks who is calling (or that the caller is a signed webhook / cron).
 SELF_AUTH_RE = re.compile(
     r"auth\.getUser\s*\(|auth\.getClaims\s*\(|jwtVerify\s*\(|verifyIdToken\s*\(|getServerSession\s*\(|"
     r"currentUser\s*\(|\bgetAuth\s*\(|\bawait\s+auth\s*\(\s*\)|constructEvent(?:Async)?\s*\(|"
     r"createHmac\s*\(|crypto\.subtle\.verify|timingSafeEqual|verify\w{0,20}(?:Signature|Webhook)\s*\(|"
     r"webhooks\.(?:verify|unmarshal)\s*\(|new\s+Webhook\s*\(|"
-    r"headers\.get\(\s*['\"]x-[\w-]{0,40}(?:secret|token|signature|api-key)[\w-]{0,20}['\"]", re.I)
+    r"headers\.get\(\s*['\"]x-[\w-]{0,40}(?:secret|token|signature|api-key)[\w-]{0,20}['\"]|"
+    r"withSupabase\s*\(\s*\{[^{}]{0,200}?auth\s*:\s*(?:['\"](?:user|secret)['\"]|\[\s*['\"](?:user|secret)['\"]"
+    r"(?:\s*,\s*['\"](?:user|secret)['\"])?\s*\])|authMode\s*[!=]==?\s*['\"](?:secret|user)['\"]", re.I)
 GETUSER_RE = re.compile(r"auth\.getUser\s*\(|auth\.getClaims\s*\(|getServerSession\s*\(|currentUser\s*\(|"
-                        r"\bgetAuth\s*\(|\bawait\s+auth\s*\(\s*\)|verifyIdToken\s*\(|jwtVerify\s*\(")
+                        r"\bgetAuth\s*\(|\bawait\s+auth\s*\(\s*\)|verifyIdToken\s*\(|jwtVerify\s*\(|"
+                        r"withSupabase\s*\(\s*\{[^{}]{0,200}?auth\s*:\s*\[?\s*['\"]user['\"]")
 SIGNED_RE = re.compile(r"constructEvent(?:Async)?\s*\(|createHmac\s*\(|crypto\.subtle\.verify|timingSafeEqual|"
                        r"verify\w{0,20}(?:Signature|Webhook)\s*\(|webhooks\.(?:verify|unmarshal)\s*\(|"
                        r"new\s+Webhook\s*\(|headers\.get\(\s*['\"]x-[\w-]{0,40}(?:secret|token|signature|api-key)"
@@ -45,6 +48,108 @@ def toml_entries(lines):
             if not val.startswith(('"', "'")):
                 val = val.split("#", 1)[0]
             yield section, m.group(1), val.strip().strip('"').strip("'"), i
+
+
+_CONFIG_NAMES = ("config.toml", "config.json", "config.jsonc")
+
+
+def _jsonc_entries(text):
+    """Yield (section, key, value, line_no) for scalar leaves of a JSON / JSONC config, with the same
+    dotted sections as the TOML reader ("functions.<name>", "auth.email"). Comments and trailing commas ok."""
+    i, n, line = 0, len(text), 1
+    stack = []          # list of [kind, path_key]; kind 'o' or 'a'
+    path = []           # keys of enclosing objects
+    pending_key = None
+    key_line = 1
+    expect_key = False
+
+    def ws():
+        nonlocal i, line
+        while i < n:
+            c = text[i]
+            if c == "\n":
+                line += 1
+                i += 1
+            elif c in " \t\r,:":
+                i += 1
+            elif text.startswith("//", i):
+                j = text.find("\n", i)
+                i = n if j < 0 else j
+            elif text.startswith("/*", i):
+                j = text.find("*/", i + 2)
+                j = n if j < 0 else j + 2
+                line += text.count("\n", i, j)
+                i = j
+            else:
+                break
+
+    while True:
+        ws()
+        if i >= n:
+            return
+        c = text[i]
+        in_obj = bool(stack) and stack[-1] == "o"
+        if c == "{" or c == "[":
+            stack.append("o" if c == "{" else "a")
+            path.append(pending_key if pending_key is not None else "")
+            pending_key = None
+            i += 1
+            continue
+        if c == "}" or c == "]":
+            if stack:
+                stack.pop()
+                path.pop()
+            i += 1
+            continue
+        if c == '"':
+            j = i + 1
+            buf = []
+            while j < n and text[j] != '"':
+                if text[j] == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                    continue
+                buf.append(text[j])
+                j += 1
+            val = "".join(buf)
+            start_line = line
+            line += text.count("\n", i, j)
+            i = j + 1
+            if in_obj and pending_key is None:
+                pending_key, key_line = val, start_line
+                continue
+            scalar = val
+        else:
+            m = re.compile(r"[^\s,\]\}/]+").match(text, i)
+            if not m:
+                i += 1
+                continue
+            scalar = m.group(0)
+            i = m.end()
+            start_line = line
+        if pending_key is not None:
+            section = ".".join(p for p in path[1:] if p)
+            yield section, pending_key, scalar, key_line
+            pending_key = None
+
+
+def config_files(repo):
+    """The Supabase CLI config each supabase/ folder actually uses: config.json(c) wins over config.toml
+    (CLI 3.x reports the TOML as shadowed). Returns [(rel, kind)] with kind 'toml' or 'json'."""
+    by_dir = {}
+    for rel in repo.rels():
+        base = posixpath.basename(rel)
+        d = posixpath.dirname(rel)
+        if base in _CONFIG_NAMES and (d == "supabase" or d.endswith("/supabase")):
+            by_dir.setdefault(d, {})[base] = rel
+    out = []
+    for d in sorted(by_dir):
+        names = by_dir[d]
+        for base in ("config.jsonc", "config.json", "config.toml"):
+            if base in names:
+                out.append((names[base], "toml" if base.endswith(".toml") else "json"))
+                break
+    return out
 
 
 def _resolve(repo, from_rel, spec):
@@ -81,21 +186,21 @@ def _function_files(repo, func_dir):
 
 def check_config(repo):
     out = []
-    for rel in repo.rels():
-        if not (rel == "supabase/config.toml" or rel.endswith("/supabase/config.toml")):
-            continue
+    for rel, kind in config_files(repo):
         f = repo.files[rel]
         sup_dir = posixpath.dirname(rel)
         funcs = {}
-        for section, key, val, ln in toml_entries(f.lines):
+        entries = toml_entries(f.lines) if kind == "toml" else _jsonc_entries(f.text)
+        for section, key, val, ln in entries:
             if section.startswith("functions.") and section.count(".") >= 1:
                 name = section.split(".", 1)[1]
                 funcs.setdefault(name, {})[key] = (val, ln)
             if section == "auth.email" and key == "enable_confirmations" and val.lower() == "false":
                 out.append(finding(
                     "PL-018", "low", "Sign-ups need no email confirmation", rel, ln,
-                    f"[auth.email] enable_confirmations = false",
-                    "Set enable_confirmations = true under [auth.email] and turn on 'Confirm email' in the "
+                    f"[auth.email] enable_confirmations = false" if kind == "toml" else
+                    '"auth": {"email": {"enable_confirmations": false}}',
+                    "Set enable_confirmations to true under auth.email and turn on 'Confirm email' in the "
                     "Supabase dashboard, so nobody can sign up with someone else's address.",
                     obj="auth.email"))
         for name in sorted(funcs):
@@ -103,6 +208,8 @@ def check_config(repo):
             if not vj or vj[0].lower() != "false":
                 continue
             ln = vj[1]
+            where = f"[functions.{name}] verify_jwt = false" if kind == "toml" else \
+                f'"functions": {{"{name}": {{"verify_jwt": false}}}}'
             entry = funcs[name].get("entrypoint")
             func_dir = posixpath.join(sup_dir, "functions", name)
             if entry:
@@ -114,22 +221,23 @@ def check_config(repo):
             if svc and not self_auth:
                 out.append(finding(
                     "PL-017", "high", "Edge function open without sign-in while using the service key", rel, ln,
-                    f"[functions.{name}] verify_jwt = false; {svc[1]}:{svc[2]} uses the service role key and "
+                    f"{where}; {svc[1]}:{svc[2]} uses the service role key and "
                     f"never checks the caller",
-                    f"Set verify_jwt = true for {name}, or check the caller inside the function "
-                    f"(supabase.auth.getUser with the request's Authorization header) before using the service key.",
+                    f"Set verify_jwt to true for {name}, or check the caller inside the function "
+                    f"(supabase.auth.getUser with the request's Authorization header, or withSupabase "
+                    f"with auth \"user\") before using the service key.",
                     obj=obj))
             elif svc:
                 out.append(finding(
                     "PL-017", "info", "Edge function skips the sign-in gate but checks the caller itself", rel, ln,
-                    f"[functions.{name}] verify_jwt = false; uses the service role key and has its own caller "
+                    f"{where}; uses the service role key and has its own caller "
                     f"check (getUser / signature / secret header)",
                     "Fine if the in-function check covers every code path; keep it that way.", obj=obj))
             else:
                 out.append(finding(
                     "PL-017", "info", "Edge function can be called without signing in", rel, ln,
-                    f"[functions.{name}] verify_jwt = false" + ("" if files else " (function folder not found)"),
-                    f"Make sure {name} is meant to be public; otherwise set verify_jwt = true.", obj=obj))
+                    where + ("" if files else " (function folder not found)"),
+                    f"Make sure {name} is meant to be public; otherwise set verify_jwt to true.", obj=obj))
     return out
 
 

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://supabase.com/schemas/project-config/v1.json",
+  // written by supabase init (CLI 3.4)
+  "project_id": "demo",
+  "auth": {
+    "site_url": "http://127.0.0.1:3000", /* inline */
+    "email": {
+      "enable_signup": true,
+      "enable_confirmations": false,
+    },
+  },
+  "functions": {
+    "admin-export": {
+      "verify_jwt": false
+    },
+    "me-only": { "verify_jwt": false },
+    "hello": {
+      "verify_jwt": false,
+    },
+  },
+}

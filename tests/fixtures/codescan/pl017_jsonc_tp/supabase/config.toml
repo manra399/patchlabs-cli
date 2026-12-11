@@ -1,0 +1,3 @@
+# stale file, shadowed by config.jsonc
+[functions.hello]
+verify_jwt = true

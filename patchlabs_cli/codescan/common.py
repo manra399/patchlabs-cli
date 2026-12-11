@@ -70,7 +70,7 @@ def _wanted(base):
     ext = low[i:] if i > 0 else ""
     if ext in CODE_EXT or ext in (".sql", ".rules", ".py"):
         return True
-    if low in ("config.toml", "database.rules.json", "package.json") or low.startswith(".env"):
+    if low in ("config.toml", "config.json", "config.jsonc", "database.rules.json", "package.json") or low.startswith(".env"):
         return True
     if low.endswith(".rules.json"):
         return True

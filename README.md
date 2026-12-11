@@ -16,8 +16,8 @@ versions only, skip it with `--offline`), and the requests to the site you give 
 |---|---|---|---|
 | PL-009 | critical, high, medium, low | Tokens and passwords saved in Claude Code `.claude/settings.local.json` or `.claude/settings.json` ("don't ask again" allow rules and `env` values); critical when git tracks the file. Also flags a committed local settings file, and a package whose `npm publish` would ship it (npm ignores your global git excludes) | Secret saved in a Claude Code settings file |
 | PL-010 | critical, high | Supabase service role keys, live Stripe or Supabase secret keys, and secrets behind a public env prefix (`VITE_`, `NEXT_PUBLIC_`, ...) in browser code or `.env` files | Service role key in client code |
-| PL-017 | high, info | Edge functions with JWT checks off that use the service role key and check the caller nowhere | Edge function open without sign-in while using the service key |
-| PL-018 | low | Email confirmation switched off in `supabase/config.toml` | Sign-ups need no email confirmation |
+| PL-017 | high, info | Edge functions with JWT checks off that use the service role key (including `ctx.supabaseAdmin` from `withSupabase`) and check the caller nowhere; reads `supabase/config.toml`, `config.json` and the `config.jsonc` that Supabase CLI 3.4+ writes (a JSON config shadows the TOML, as in the CLI) | Edge function open without sign-in while using the service key |
+| PL-018 | low | Email confirmation switched off in `supabase/config.toml`, `config.json` or `config.jsonc` | Sign-ups need no email confirmation |
 | PL-019 | critical, high | Access decided from `user_metadata`, which users can change themselves | Access decided by user_metadata, which users can edit |
 | PL-020 | high | Admin email lists, or admin flags in browser code or browser storage | Admin check only in the browser |
 | PL-021 | high | Stripe, Lemon Squeezy or Paddle webhook that reads the body and does not check the signature | Payment webhook doesn't verify its signature |

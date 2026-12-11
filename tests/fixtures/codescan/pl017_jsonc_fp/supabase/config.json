@@ -1,0 +1,8 @@
+{
+  "auth": {"email": {"enable_confirmations": true}, "sms": {"enable_confirmations": false}},
+  "functions": {
+    "cron-digest": {"verify_jwt": false},
+    "normal": {"verify_jwt": true}
+  },
+  "notes": "verify_jwt false is a string here"
+}

@@ -41,6 +41,31 @@ class TestPL017(unittest.TestCase):
         self.assertFalse(any("normal" in f["evidence"] for f in run("pl017_fp")["findings"]))
 
 
+class TestPL017Jsonc(unittest.TestCase):
+    """Supabase CLI 3.4+ writes supabase/config.jsonc; config.json(c) shadows config.toml."""
+
+    def test_open_function_with_supabase_admin_is_high(self):
+        self.assertEqual(hits("pl017_jsonc_tp", "PL-017", "high"), [("supabase/config.jsonc", 14, "high")])
+
+    def test_user_mode_and_public_function_are_info(self):
+        self.assertEqual(hits("pl017_jsonc_tp", "PL-017", "info"),
+                         [("supabase/config.jsonc", 16, "info"), ("supabase/config.jsonc", 18, "info")])
+
+    def test_shadowed_toml_ignored(self):
+        self.assertFalse(any(f["file"].endswith("config.toml") for f in run("pl017_jsonc_tp")["findings"]))
+
+    def test_confirmations_off_in_jsonc(self):
+        self.assertEqual(hits("pl017_jsonc_tp", "PL-018"), [("supabase/config.jsonc", 9, "low")])
+
+    def test_user_mode_counts_as_caller_check_for_pl022(self):
+        self.assertFalse(any(f["id"] == "PL-022" and "me-only" in f["file"] for f in run("pl017_jsonc_tp")["findings"]))
+
+    def test_near_miss_secret_mode_and_sms(self):
+        self.assertEqual(hits("pl017_jsonc_fp", "PL-017", "high"), [])
+        self.assertEqual(len(hits("pl017_jsonc_fp", "PL-017", "info")), 1)
+        self.assertEqual(hits("pl017_jsonc_fp", "PL-018"), [])
+
+
 class TestPL018(unittest.TestCase):
     def test_confirmations_off(self):
         self.assertEqual(hits("pl018_tp", "PL-018"), [("supabase/config.toml", 6, "low")])
