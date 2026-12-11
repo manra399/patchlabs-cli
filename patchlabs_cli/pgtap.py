@@ -85,6 +85,10 @@ def finding_test(f):
                 f"where c.oid = to_regclass({lit('public.' + t)})), true)")
         what = "API roles cannot select from it" if mat else "uses the caller's policies (security_invoker)"
         return cond, f"{fid} view public.{t}: {what} [{where}]"
+    if fid == "PL-045" and subject:
+        cond = (f"not exists (select 1 from pg_policies where schemaname = 'realtime' and tablename = 'messages' "
+                f"and policyname = {lit(subject)} and coalesce(qual, '') || coalesce(with_check, '') !~* 'topic')")
+        return cond, f"{fid} realtime.messages policy {subject}: checks the channel (topic) [{where}]"
     return None
 
 

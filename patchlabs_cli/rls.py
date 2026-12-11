@@ -13,7 +13,8 @@ TITLES = {"PL-001": "Anyone with the public key can read personal data", "PL-002
           "PL-005": "Policy is always true", "PL-006": "SECURITY DEFINER function exposure", "PL-007": "Public storage bucket",
           "PL-008": "Row level security is not enabled",
           "PL-014": "View skips row level security", "PL-038": "Any signed-in user can add themselves to any team",
-          "PL-041": "AI document search skips row level security"}
+          "PL-041": "AI document search skips row level security",
+          "PL-045": "Realtime channels open to every user, with stored messages replayable"}
 FIXES = {
     "PL-001": "Limit the policy to the row owner, for example using (auth.uid() = user_id), or drop the anon role from it.",
     "PL-002": "Scope the policy to the row owner, for example using (auth.uid() = user_id), instead of any signed-in user.",
@@ -32,6 +33,10 @@ FIXES = {
     "PL-041": "Filter by the caller inside the function: add where owner_id = auth.uid() (do not take the user id as a parameter), "
               "or make it security invoker so the table's owner-only policies apply; revoke execute from anon. For HNSW indexes "
               "under RLS, set hnsw.iterative_scan = relaxed_order so a user still gets their own matches.",
+    "PL-045": "Check the channel in the policy: using ((select realtime.topic()) = 'room:' || (select auth.uid())::text), or join "
+              "a membership table on realtime.topic() (exists (select 1 from public.room_members m where m.room_topic = "
+              "(select realtime.topic()) and m.user_id = (select auth.uid()))). Give persistence (storing messages) its own "
+              "INSERT policy for the people who may write history, and keep anon out unless the channel is meant to be public.",
 }
 RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 PERSONAL = re.compile(r"email|phone|address|dob|birth|ssn|passport", re.I)
@@ -360,6 +365,7 @@ def analyze(files):
     tables, functions, buckets, findings, views = {}, {}, [], [], {}
     default_exec = {"public": set(DEFAULT_FN_EXEC)}
     fn_defs = {}  # (schema, name) -> function; `functions` keys by bare name, preferring public
+    rt_policies = {}  # policies on realtime.messages, which decide who joins private channels and replays stored messages
 
     def revoke_fn(f, roles):
         f["revoked"] |= roles
@@ -403,6 +409,18 @@ def analyze(files):
                         tables.pop(norm(nm.strip())[1], None)
             elif (m := CREATE_POLICY.match(st)):
                 schema, t = norm(m.group(2))
+                if (schema, t) == ("realtime", "messages"):
+                    rest = m.group(3)
+                    cmd = (re.search(r"\bfor\s+(all|select|insert|update|delete)\b", rest, re.I) or [None, "all"])[1].lower()
+                    roles_m = re.search(r"\bto\s+(.*?)(?=\busing\b|\bwith\s+check\b|$)", rest, re.I | re.S)
+                    roles = {r.strip().strip('"').lower() for r in roles_m.group(1).split(",")} if roles_m else {"public"}
+                    u = re.search(r"\busing\b", rest, re.I)
+                    wc = re.search(r"\bwith\s+check\b", rest, re.I)
+                    rt_policies[m.group(1).strip('"')] = {"cmd": cmd, "roles": roles,
+                                                         "using": balanced(rest, u.end())[0] if u else None,
+                                                         "check": balanced(rest, wc.end())[0] if wc else None,
+                                                         "file": path, "line": line, "stmt": st}
+                    continue
                 if schema != "public" or t not in tables:
                     continue
                 rest = m.group(3)
@@ -416,7 +434,9 @@ def analyze(files):
                                                                 "file": path, "line": line, "stmt": st}
             elif (m := DROP_POLICY.match(st)):
                 schema, t = norm(m.group(2))
-                if t in tables:
+                if (schema, t) == ("realtime", "messages"):
+                    rt_policies.pop(m.group(1).strip('"'), None)
+                elif schema == "public" and t in tables:
                     tables[t]["policies"].pop(m.group(1).strip('"'), None)
             elif (m := CREATE_FUNCTION.match(st)):
                 schema, fn = norm(m.group(1))
@@ -588,6 +608,8 @@ def analyze(files):
             if p["cmd"] == "update" and p["check"] is None:
                 find("PL-004", "medium", t["name"], p["file"], p["line"], p["stmt"],
                      "Without WITH CHECK the USING rule decides what a row may be changed into.", subject=pname)
+    for pname, p in rt_policies.items():
+        rt_policy_finding(p, pname, find)
     personal_cols = {n: [c for c in t["columns"] if PERSONAL.search(c)] for n, t in tables.items()}
     personal_cols = {n: c for n, c in personal_cols.items() if c}
     personal_tables = set(personal_cols)
@@ -690,6 +712,41 @@ def team_joins(tables, functions, find):
             if personal:
                 detail += "; personal columns behind it: " + ", ".join(personal)
             find("PL-038", "critical" if personal else "high", mname, p["file"], p["line"], p["stmt"], detail + ".")
+
+
+RT_TOPIC = re.compile(r"realtime\s*\.\s*topic\s*\(|\btopic\b", re.I)
+RT_KEYWORDS = {"in", "and", "or", "not", "select", "exists", "coalesce", "any", "array", "lower", "upper", "nullif", "cast",
+               "split_part", "starts_with", "left", "right", "substring", "position", "length"}
+
+
+def rt_open(expr):
+    """True when a realtime.messages policy condition lets a user into every channel: no topic check, no subquery and no
+    helper function (either may check the channel; we can't tell, so we stay quiet)."""
+    if expr is None or is_false(expr) or RT_TOPIC.search(expr) or re.search(r"\bfrom\b", expr, re.I):
+        return False
+    for sc, name in FN_REF.findall(expr):
+        if (sc or "").lower() != "auth" and name.lower() not in RT_KEYWORDS:
+            return False
+    return True
+
+
+def rt_policy_finding(p, pname, find):
+    """PL-045: a policy on realtime.messages with no channel (topic) check. Since Realtime Replay went GA (11 Dec 2026),
+    a client can store broadcasts for up to 72 hours, and anyone the SELECT policy lets in replays them on join."""
+    anon = bool(p["roles"] & {"anon", "public"})
+    who = ("anyone with your public key" if anon else "any signed-in user (anonymous sign-ins count)")
+    reads, writes = p["cmd"] in ("select", "all"), p["cmd"] in ("insert", "all")
+    if reads and rt_open(p["using"]) and not re.search(r"\bextension\b(?![^)]*broadcast)", p["using"] or "", re.I):
+        find("PL-045", "high" if anon else "medium", "realtime.messages", p["file"], p["line"], p["stmt"],
+             f"No channel check: {who} can join every private channel and receive its broadcasts, and with Realtime Replay "
+             "replay up to 100 stored messages per channel from the last 72 hours, including rows sent by realtime.send() "
+             "or broadcast_changes() triggers", subject=pname)
+        return
+    rule = p["check"] if p["check"] is not None else p["using"]
+    if writes and rt_open(rule) and not re.search(r"\bextension\b(?![^)]*persistence)", rule or "", re.I):
+        find("PL-045", "medium" if anon else "low", "realtime.messages", p["file"], p["line"], p["stmt"],
+             f"No channel check: {who} can send and store messages in every private channel, and everyone who joins "
+             "that channel later replays them as history", subject=pname)
 
 
 PROOF = "Found by reading the migration SQL; not tested against a live database."
