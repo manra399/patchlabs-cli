@@ -31,6 +31,7 @@ CHECK_TITLES.update({
     "PL-036": "No Referrer-Policy",
     "PL-037": "Personal data sent in a request header or to an AI model API",
     "PL-039": "Passwords stored or looked up in plain text",
+    "PL-046": "App uses an OpenAI model that is shut down or about to be",
 })
 
 
