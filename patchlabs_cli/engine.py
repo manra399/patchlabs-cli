@@ -1,7 +1,7 @@
 """Runs the code checks and the static RLS read on one repository, then merges the findings."""
 import time
 
-from . import rls, sqlfiles
+from . import paidstate, rls, sqlfiles
 from .codescan import scan as codescan_scan
 from .findings import counts, order_and_limit
 
@@ -17,7 +17,11 @@ def scan_repo(root, offline=False):
         files, sql_stats = sqlfiles.collect(root)
         n_tables = 0
         for project, group in sqlfiles.group(files).items():
-            tables, raw = rls.analyze(group)
+            try:
+                paid = paidstate.webhook_writes(root, project)
+            except OSError:
+                paid = {}
+            tables, raw = rls.analyze(group, paid_writes=paid)
             n_tables += len(tables)
             found.extend(rls.to_findings(raw))
         stats.update(sql_stats)

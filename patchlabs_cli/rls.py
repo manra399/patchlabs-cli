@@ -14,7 +14,8 @@ TITLES = {"PL-001": "Anyone with the public key can read personal data", "PL-002
           "PL-008": "Row level security is not enabled",
           "PL-014": "View skips row level security", "PL-038": "Any signed-in user can add themselves to any team",
           "PL-041": "AI document search skips row level security",
-          "PL-045": "Realtime channels open to every user, with stored messages replayable"}
+          "PL-045": "Realtime channels open to every user, with stored messages replayable",
+          "PL-047": "Users can set their own paid status"}
 FIXES = {
     "PL-001": "Limit the policy to the row owner, for example using (auth.uid() = user_id), or drop the anon role from it.",
     "PL-002": "Scope the policy to the row owner, for example using (auth.uid() = user_id), instead of any signed-in user.",
@@ -37,6 +38,10 @@ FIXES = {
               "a membership table on realtime.topic() (exists (select 1 from public.room_members m where m.room_topic = "
               "(select realtime.topic()) and m.user_id = (select auth.uid()))). Give persistence (storing messages) its own "
               "INSERT policy for the people who may write history, and keep anon out unless the channel is meant to be public.",
+    "PL-047": "Let only the payment webhook write paid state. Drop the user INSERT/UPDATE policy on that table, or revoke "
+              "insert, update on it from anon and authenticated and grant update (only the columns users may edit), or add a "
+              "before insert or update trigger that keeps the paid columns unchanged unless auth.role() = 'service_role'. "
+              "The webhook uses the service role, so it still writes. See https://patchlabs.dev/learn/lovable-payments-paid-access",
 }
 RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 PERSONAL = re.compile(r"email|phone|address|dob|birth|ssn|passport", re.I)
@@ -52,6 +57,7 @@ NEXT_TUPLE = re.compile(r"\s*,")
 MAX_STATEMENT, MAX_NAME = 50_000, 200
 CREATE_POLICY = re.compile(rf'^create\s+policy\s+("[^"]+"|\S+)\s+on\s+({NAME})(.*)$', F)
 DROP_POLICY = re.compile(rf'^drop\s+policy\s+(?:if\s+exists\s+)?("[^"]+"|\S+)\s+on\s+({NAME})', F)
+CREATE_TRIGGER = re.compile(rf"^create\s+(?:or\s+replace\s+)?(?:constraint\s+)?trigger\s+{IDENT}\s+before\s+(.*?)\s+on\s+({NAME})", F)
 CREATE_FUNCTION = re.compile(rf"^create\s+(?:or\s+replace\s+)?function\s+({NAME})\s*\(", F)
 GRANT_FUNCTION = re.compile(rf"^grant\s+(?:execute|all)(?:\s+privileges)?\s+on\s+(?:function\s+({NAME})|all\s+functions\s+in\s+schema\s+(\w+))"
                             r".*?\bto\s+(.*)$", F)
@@ -360,8 +366,9 @@ def returned_personal(st, head, body, returns, reads, personal_cols):
     return sorted({c for t in reads for c in personal_cols.get(t, []) if re.search(rf"\b{re.escape(c)}\b", body, re.I)})
 
 
-def analyze(files):
-    """files: [(path, sql)] in migration order. Returns (tables, findings)."""
+def analyze(files, paid_writes=None):
+    """files: [(path, sql)] in migration order. paid_writes: {table: {"cols", "file", "line"}} from
+    paidstate.webhook_writes(), for PL-047. Returns (tables, findings)."""
     tables, functions, buckets, findings, views = {}, {}, [], [], {}
     default_exec = {"public": set(DEFAULT_FN_EXEC)}
     fn_defs = {}  # (schema, name) -> function; `functions` keys by bare name, preferring public
@@ -388,7 +395,8 @@ def analyze(files):
                 cols = [re.match(rf"\s*({IDENT})", p).group(1).strip('"').lower() for p in split_top(body or "")
                         if re.match(rf"\s*{IDENT}", p) and not re.match(r"\s*(constraint|primary|unique|foreign|check|exclude|like)\b", p, re.I)]
                 vec = any(VECTOR_TYPE.match(p) for p in split_top(body or ""))
-                tables[t] = {"name": t, "rls": False, "policies": {}, "columns": cols, "vector": vec, "file": path, "line": line, "stmt": st}
+                tables[t] = {"name": t, "rls": False, "policies": {}, "columns": cols, "vector": vec, "file": path, "line": line, "stmt": st,
+                             "guard": set(), "triggers": []}
             elif (m := ALTER_TABLE.match(st)):
                 schema, t = norm(m.group(1))
                 if schema != "public" or t not in tables:
@@ -531,7 +539,17 @@ def analyze(files):
                 for nm in TRAILING_DROP.sub("", st[m.end():].rstrip()).split(","):
                     if len(nm.strip()) <= MAX_NAME:
                         views.pop(norm(nm.strip())[1], None)
+            elif (m := CREATE_TRIGGER.match(st)):
+                schema, t = norm(m.group(2))
+                fnm = re.search(rf"\bexecute\s+(?:function|procedure)\s+({NAME})\s*\(", st, re.I)
+                if schema == "public" and t in tables and re.search(r"\b(insert|update)\b", m.group(1), re.I) and fnm:
+                    tables[t]["triggers"].append(norm(fnm.group(1))[1])
             elif (m := GRANT_TABLE.match(st)):
+                if re.search(r"\b(all|insert|update)\b", m.group(2), re.I):
+                    for nm in re.findall(NAME, m.group(3)):
+                        sc, t = norm(nm)
+                        if sc == "public" and t in tables and m.group(1).lower() == "revoke":
+                            tables[t]["guard"].add("revoke")
                 if not re.search(r"\b(all|select)\b", m.group(2), re.I):
                     continue
                 roles = {r.strip().strip('"').lower() for r in re.sub(r"\b(with\s+grant\s+option|cascade|restrict)\b", "", m.group(4),
@@ -657,6 +675,8 @@ def analyze(files):
             detail += "; personal columns: " + ", ".join(personal)
         find("PL-014", sev, name, v["file"], v["line"], v["stmt"], detail + ".")
     team_joins(tables, functions, find)
+    if paid_writes:
+        paid_state(tables, paid_writes, find, functions)
     for name, path, line, st in buckets:
         find("PL-007", "medium", None, path, line, st, f"Bucket {name or '(unnamed)'} serves its files to anyone with the link.", subject=name)
     findings.sort(key=lambda x: (RANK[x["severity"]], x["id"], x["file"], x["line"]))
@@ -750,6 +770,51 @@ def rt_policy_finding(p, pname, find):
 
 
 PROOF = "Found by reading the migration SQL; not tested against a live database."
+
+
+SERVICE_ONLY = re.compile(r"service_role", re.I)
+PLATFORM_ADMIN = re.compile(r"admin|has_role|is_staff|staff|moderator|superuser", re.I)
+TENANT_ROLE = re.compile(r"principal|owner|manager|teacher|coach|seller|vendor|member|landlord", re.I)
+PAID_PIN = re.compile(r"=\s*'[^']*'|\bis\s+(?:not\s+)?(?:null|true|false)\b|=\s*(?:true|false)\b|\bselect\b|\bnot\s+in\b|<>|!=", re.I)
+
+
+def paid_state(tables, paid_writes, find, functions):
+    """PL-047: a table the payment webhook writes paid state to also has an INSERT/UPDATE policy for users, with no
+    trigger, revoke or column grant guarding it and no WITH CHECK that pins the paid columns."""
+    from .paidstate import paid_columns
+    for tname, w in sorted(paid_writes.items()):
+        t = tables.get(tname)
+        if not t or not t["rls"] or t["guard"]:
+            continue  # no RLS is PL-008's finding; a trigger, revoke or column grant is a guard we do not second-guess
+        cols = sorted(paid_columns(tname, w["cols"], t["columns"]) & (set(t["columns"]) | set(w["cols"])))
+        if not cols:
+            continue
+        guard_fns = [fn_body(functions[f]["stmt"]) for f in t["triggers"] if f in functions]
+        if any(re.search(r"service_role|auth\s*\.\s*role\s*\(|current_user|session_user|request\.jwt", b, re.I)
+               or any(re.search(rf"\b(?:new|old)\s*\.\s*{re.escape(c)}\b", b, re.I) for c in cols) for b in guard_fns):
+            continue  # a before trigger that looks at the paid columns or the caller's role (an updated_at trigger does not count)
+        for pname, p in sorted(t["policies"].items()):
+            if p["cmd"] not in ("insert", "update", "all") or p["roles"] <= {"service_role", "postgres", "supabase_admin"}:
+                continue
+            check = p["check"] if p["check"] is not None else p["using"]
+            if check is None or is_false(check):
+                continue
+            both = " ".join(e for e in (p["using"], p["check"]) if e)
+            if SERVICE_ONLY.search(both):
+                continue  # 'service role can manage' policies written for public that check the caller's role
+            if PLATFORM_ADMIN.search(both) and not TENANT_ROLE.search(both):
+                continue  # staff of the app itself setting paid state is how admin dashboards work
+            pinned = [c for c in cols if re.search(rf"\b{re.escape(c)}\b[^,)]*?(?:{PAID_PIN.pattern})", check, re.I)
+                      or re.search(rf"(?:{PAID_PIN.pattern})[^,(]*?\b{re.escape(c)}\b", check, re.I)]
+            if pinned:
+                continue
+            anon = bool(p["roles"] & {"anon", "public"}) and not SIGNED_IN_ONLY.search(check or "")
+            verb = {"insert": "insert", "update": "update", "all": "insert and update"}[p["cmd"]]
+            who = "anyone with the public key" if anon else "a signed-in user"
+            detail = (f"The payment webhook ({w['file']}) writes {', '.join(cols)} on {tname} with the service role, and policy "
+                      f"\"{pname}\" lets {who} {verb} rows there with nothing pinning those columns, so a free user can mark "
+                      f"themselves paid with one request to the Supabase API")
+            find("PL-047", "critical" if anon else "high", tname, p["file"], p["line"], p["stmt"], detail + ".", subject=pname)
 
 
 def to_findings(raw):
