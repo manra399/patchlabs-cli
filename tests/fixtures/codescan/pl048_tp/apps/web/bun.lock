@@ -1,0 +1,7 @@
+{
+  "lockfileVersion": 1,
+  "workspaces": {"": {"name": "web"}},
+  "packages": {
+    "vite": ["vite@6.3.5", "", {}, "sha512-x"],
+  }
+}

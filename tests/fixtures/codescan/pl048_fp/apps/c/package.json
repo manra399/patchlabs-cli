@@ -1,0 +1,5 @@
+{
+  "name": "c",
+  "scripts": {"dev": "vite"},
+  "devDependencies": {"vite": "^8.4.0"}
+}

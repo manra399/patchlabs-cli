@@ -1,0 +1,10 @@
+{
+  "name": "web",
+  "scripts": {
+    "dev": "vite --host --port 3000",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}
