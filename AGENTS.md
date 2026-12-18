@@ -24,6 +24,6 @@ patchlabs pgtap . -o supabase/tests/database/patchlabs_rls.test.sql       # RLS 
 ## Working on this repository
 
 - Python package, entry point `patchlabs` (see `pyproject.toml`). Checks live in `patchlabs_cli/`.
-- Run the tests with `python -m pytest tests` before every change. Each check has fixtures for both the leak and the safe version, so it reports no false alarm on the safe one; keep both when you change a rule.
+- Run the tests with `python -m pytest tests` before every change. Checks are tested on fixtures in `tests/fixtures`, including safe versions that must not be flagged (false-alarm cases); add both when you change or add a rule.
 - Keep finding IDs, titles and severities identical to https://patchlabs.dev/findings: the site, the API and this CLI share them.
 - No new network calls, telemetry or database connections: the README's privacy promise is part of the product.
