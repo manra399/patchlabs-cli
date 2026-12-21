@@ -8,6 +8,11 @@ It never connects to a database, never runs or rebuilds your migrations, and nev
 sends no repository contents anywhere. The only network calls are the dependency lookup to OSV (package names and
 versions only, skip it with `--offline`), and the requests to the site you give to `patchlabs headers`.
 
+The first time `patchlabs scan` runs in a terminal it asks one optional question, how you found PatchLabs, and
+never again. Enter skips it. Only a chosen answer is sent, as an anonymous daily count (`{"p": "/found/claude",
+"r": "cli"}` to `https://api.patchlabs.dev/t`). It is never asked in CI, in a pipe, with `--json` or `--offline`, or
+when `PATCHLABS_NO_ASK=1` is set.
+
 ## What it checks
 
 ### Code, dependencies and SQL: `patchlabs scan`

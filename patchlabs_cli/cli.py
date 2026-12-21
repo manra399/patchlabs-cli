@@ -8,7 +8,7 @@ import json
 import os
 import sys
 
-from . import __version__, output, pgtap, posture, sarif, sqlfiles
+from . import __version__, found, output, pgtap, posture, sarif, sqlfiles
 from .codescan.common import SEVERITY_RANK
 from .engine import scan_repo
 
@@ -149,7 +149,10 @@ def main(argv=None):
     except SystemExit as e:  # argparse exits 0 for --help and --version, 2 for usage errors
         return e.code if isinstance(e.code, int) else EXIT_USAGE
     if args.command == "scan":
-        return _scan(args)
+        code = _scan(args)
+        if code in (EXIT_OK, EXIT_FINDINGS) and found.should_ask(args):
+            found.ask()
+        return code
     if args.command == "pgtap":
         return _pgtap(args)
     return _headers(args)
