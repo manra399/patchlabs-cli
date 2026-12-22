@@ -232,8 +232,8 @@ jobs:
 
 ## Research
 
-PatchLabs rebuilt 318 public Lovable and Supabase apps in November 2026. 106 of them let the wrong people read
-personal data. The method is at [patchlabs.dev/research](https://patchlabs.dev/research).
+PatchLabs rebuilt 318 public Lovable and Supabase apps in November 2026. On the 24 Nov 2026 re-check, 97 of them
+(31%) let the wrong people read personal data (106 on the first run, 5 Nov). The method is at [patchlabs.dev/research](https://patchlabs.dev/research).
 
 ## License
 
