@@ -16,7 +16,7 @@ patchlabs pgtap . -o supabase/tests/database/patchlabs_rls.test.sql       # RLS 
 
 - It only reads files. It never connects to a database, never runs migrations or code, and sends no repository contents anywhere. The only network calls are the OSV lookup (package names and versions) and the requests `patchlabs headers` makes.
 - The first `patchlabs scan` in an interactive terminal asks one optional question (how the user found PatchLabs) and waits for Enter. Agents' shells are rarely terminals, so it is normally skipped; to be sure, set `PATCHLABS_NO_ASK=1` or pass `--json`. Never answer it on the user's behalf.
-- Every finding has a stable ID (PL-001 to PL-048), a severity, the file and line, and the fix. Explain the fix to the user and propose it as a change they review. Never apply SQL to a live database yourself.
+- Every finding has a stable ID (PL-001 to PL-049), a severity, the file and line, and the fix. Explain the fix to the user and propose it as a change they review. Never apply SQL to a live database yourself.
 - It reads the SQL in the repo, so policies changed only in the Supabase dashboard are invisible to it. Suggest the user also runs Supabase's Security Advisor.
 - Never ask the user to paste a `service_role` key or a database password. The scan doesn't need either.
 - Finding pages: `https://patchlabs.dev/findings/pl-0xx` (for example https://patchlabs.dev/findings/pl-008).

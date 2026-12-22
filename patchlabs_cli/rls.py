@@ -15,7 +15,8 @@ TITLES = {"PL-001": "Anyone with the public key can read personal data", "PL-002
           "PL-014": "View skips row level security", "PL-038": "Any signed-in user can add themselves to any team",
           "PL-041": "AI document search skips row level security",
           "PL-045": "Realtime channels open to every user, with stored messages replayable",
-          "PL-047": "Users can set their own paid status"}
+          "PL-047": "Users can set their own paid status",
+          "PL-049": "Customers' API keys stored as plain text"}
 FIXES = {
     "PL-001": "Limit the policy to the row owner, for example using (auth.uid() = user_id), or drop the anon role from it.",
     "PL-002": "Scope the policy to the row owner, for example using (auth.uid() = user_id), instead of any signed-in user.",
@@ -43,6 +44,13 @@ FIXES = {
               "before insert or update trigger that keeps the paid columns unchanged unless auth.role() = 'service_role'. "
               "The webhook uses the service role, so it still writes. See https://patchlabs.dev/learn/lovable-payments-paid-access",
 }
+FIXES["PL-049"] = (
+    "Don't keep a key someone can spend with as readable text. Put it in Supabase Vault (select vault.create_secret(key, "
+    "name) from a security definer function or edge function, and store only the returned secret id in your table), or "
+    "encrypt it in an edge function before saving (AES-GCM with a key in your function secrets) and decrypt only on the "
+    "server when you call the provider. Then stop the browser reading it: revoke select (the key column) on the table "
+    "from anon, authenticated, and show users only the last 4 characters. If the table was ever readable more widely, "
+    "ask users to rotate those keys. See https://patchlabs.dev/findings/pl-049")
 RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 PERSONAL = re.compile(r"email|phone|address|dob|birth|ssn|passport", re.I)
 IDENT = r'(?:"[^"]+"|[A-Za-z_][\w$]*)'
@@ -395,8 +403,11 @@ def analyze(files, paid_writes=None):
                 cols = [re.match(rf"\s*({IDENT})", p).group(1).strip('"').lower() for p in split_top(body or "")
                         if re.match(rf"\s*{IDENT}", p) and not re.match(r"\s*(constraint|primary|unique|foreign|check|exclude|like)\b", p, re.I)]
                 vec = any(VECTOR_TYPE.match(p) for p in split_top(body or ""))
+                types = {mm.group(1).strip('"').lower(): mm.group(2).lower() for p in split_top(body or "")
+                         if (mm := COL_TYPE.match(p))}
                 tables[t] = {"name": t, "rls": False, "policies": {}, "columns": cols, "vector": vec, "file": path, "line": line, "stmt": st,
-                             "guard": set(), "triggers": []}
+                             "guard": set(), "triggers": [], "types": types, "col_lines": {c: (path, line, st) for c in cols},
+                             "unreadable": set()}
             elif (m := ALTER_TABLE.match(st)):
                 schema, t = norm(m.group(1))
                 if schema != "public" or t not in tables:
@@ -406,9 +417,16 @@ def analyze(files, paid_writes=None):
                     tables[t]["rls"] = True
                 if re.search(r"\bdisable\s+row\s+level\s+security\b", action, re.I):
                     tables[t]["rls"] = False
-                for col in re.findall(rf"\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?({IDENT})", action, re.I):
+                for col, typ in re.findall(rf"\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?({IDENT})(?:\s+((?:\w+\s*\.\s*)?\w+))?", action, re.I):
                     if col.lower() not in ("constraint", "primary", "unique", "foreign", "check", "exclude"):
-                        tables[t]["columns"].append(col.strip('"').lower())
+                        c = col.strip('"').lower()
+                        tables[t]["columns"].append(c)
+                        tables[t]["types"][c] = (typ or "").lower()
+                        tables[t]["col_lines"][c] = (path, line, st)
+                for col in re.findall(rf"\bdrop\s+column\s+(?:if\s+exists\s+)?({IDENT})", action, re.I):
+                    c = col.strip('"').lower()
+                    tables[t]["columns"] = [x for x in tables[t]["columns"] if x != c]
+                    tables[t]["col_lines"].pop(c, None)
                 if re.search(rf"\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?{IDENT}\s+(?:\w+\s*\.\s*)?(?:vector|halfvec|sparsevec)\b", action, re.I):
                     tables[t]["vector"] = True
             elif (m := DROP_TABLE.match(st)):
@@ -544,6 +562,10 @@ def analyze(files, paid_writes=None):
                 fnm = re.search(rf"\bexecute\s+(?:function|procedure)\s+({NAME})\s*\(", st, re.I)
                 if schema == "public" and t in tables and re.search(r"\b(insert|update)\b", m.group(1), re.I) and fnm:
                     tables[t]["triggers"].append(norm(fnm.group(1))[1])
+            elif (m := COLUMN_REVOKE.match(st)):
+                sc, t = norm(m.group(2))
+                if sc == "public" and t in tables and {"authenticated", "anon"} <= {r.strip().strip('"').lower() for r in m.group(3).split(",")} | {"anon"}:
+                    tables[t]["unreadable"] |= {c.strip().strip('"').lower() for c in m.group(1).split(",")}
             elif (m := GRANT_TABLE.match(st)):
                 if re.search(r"\b(all|insert|update)\b", m.group(2), re.I):
                     for nm in re.findall(NAME, m.group(3)):
@@ -552,6 +574,11 @@ def analyze(files, paid_writes=None):
                             tables[t]["guard"].add("revoke")
                 if not re.search(r"\b(all|select)\b", m.group(2), re.I):
                     continue
+                if m.group(1).lower() == "revoke" and "authenticated" in m.group(4).lower():
+                    for nm in re.findall(NAME, m.group(3)):
+                        sc, t = norm(nm)
+                        if sc == "public" and t in tables:
+                            tables[t]["unreadable"].add("*")
                 roles = {r.strip().strip('"').lower() for r in re.sub(r"\b(with\s+grant\s+option|cascade|restrict)\b", "", m.group(4),
                                                                        flags=re.I).split(",")} & API_ROLES
                 for nm in re.findall(NAME, m.group(3)):
@@ -675,12 +702,78 @@ def analyze(files, paid_writes=None):
             detail += "; personal columns: " + ", ".join(personal)
         find("PL-014", sev, name, v["file"], v["line"], v["stmt"], detail + ".")
     team_joins(tables, functions, find)
+    stored_keys(tables, files, find, user_scoped)
     if paid_writes:
         paid_state(tables, paid_writes, find, functions)
     for name, path, line, st in buckets:
         find("PL-007", "medium", None, path, line, st, f"Bucket {name or '(unnamed)'} serves its files to anyone with the link.", subject=name)
     findings.sort(key=lambda x: (RANK[x["severity"]], x["id"], x["file"], x["line"]))
     return out_tables, findings
+
+
+COL_TYPE = re.compile(rf"\s*({IDENT})\s+((?:\w+\s*\.\s*)?\w+)", re.I)
+COLUMN_REVOKE = re.compile(rf"^revoke\s+(?:grant\s+option\s+for\s+)?(?:select|all)(?:\s+privileges)?\s*\(([^)]*)\)\s+on\s+(?:table\s+)?({NAME})\s+from\s+(.*)$", F)
+PROVIDERS = (r"openai|open_ai|anthropic|claude|gemini|google_ai|googleai|google|groq|mistral|cohere|deepseek|openrouter|perplexity|xai|grok|"
+             r"together|fireworks|replicate|huggingface|hugging_face|hf|elevenlabs|eleven_labs|assemblyai|deepgram|stability|runway|fal|"
+             r"stripe|paddle|lemonsqueezy|polar|github|gitlab|bitbucket|vercel|netlify|slack|discord|telegram|twilio|sendgrid|resend|"
+             r"mailgun|postmark|brevo|mailchimp|notion|airtable|shopify|hubspot|zapier|make|aws|azure|cloudflare|firecrawl|apify|serp|"
+             r"serpapi|tavily|exa|pinecone|qdrant|linear|jira|clickup|asana|calendly|zoom|whatsapp|meta|facebook|instagram|tiktok|"
+             r"twitter|linkedin|youtube|spotify|dropbox|trello|pipedrive|salesforce|freshdesk|intercom|byok")
+KEY_COL = re.compile(rf"^(?:\w+_)?(?:api_?key|apikey|api_secret|secret_key|client_secret|access_token|refresh_token|"
+                     rf"auth_token|bot_token|personal_access_token|private_key|app_password)s?$|"
+                     rf"^(?:{PROVIDERS})_(?:key|token|secret|pat)s?$", re.I)
+NOT_KEY_COL = re.compile(r"^(?:encrypted|enc|hashed|masked|cipher|vault)_|_(?:encrypted|enc|hash|hashed|masked|ciphertext|iv|id|ids|last4|"
+                         r"prefix|hint|preview|suffix)$", re.I)
+GENERIC_KEY_COL = re.compile(r"^(?:api_?key|apikey|secret_key|access_token|refresh_token|auth_token|private_key)s?$", re.I)
+OWN_TOKEN_TABLE = re.compile(r"share|link|invite|invitation|session|sessoes|magic|verification|verify|reset|otp|download|guest|"
+                             r"public|password|api_?keys?$|^keys$|^tokens$", re.I)
+TEXTISH = re.compile(r"^(?:text|varchar|character|char|citext|json|jsonb|string)$", re.I)
+ENCRYPTED = re.compile(r"pgsodium|vault\s*\.\s*(?:create_secret|decrypted_secrets|secrets)|pgp_sym_encrypt|encrypt(?:ed)?_?\w*\s*\(|"
+                       r"crypt\s*\(|digest\s*\(|encrypt_iv", re.I)
+
+
+def stored_keys(tables, files, find, user_scoped):
+    """PL-049: a public table keeps a key that spends money or acts for the customer (their own OpenAI or Stripe key,
+    an OAuth refresh token) as readable text. Severity follows who can read the column through the Supabase API."""
+    sql = "\n".join(s for _, s in files)
+    for t in tables.values():
+        hits = [c for c in t["columns"] if KEY_COL.match(c) and not NOT_KEY_COL.search(c)
+                and TEXTISH.match(t["types"].get(c, "text") or "text")
+                and not (GENERIC_KEY_COL.match(c) and OWN_TOKEN_TABLE.search(t["name"]))]
+        if not hits:
+            continue
+        hits = [c for c in hits if not re.search(rf"\b{re.escape(c)}\b[^;]{{0,200}}?(?:{ENCRYPTED.pattern})|(?:{ENCRYPTED.pattern})[^;]{{0,200}}?\b{re.escape(c)}\b",
+                                                 sql, re.I)]
+        if not hits:
+            continue
+        hidden = "*" in t["unreadable"] or all(c in t["unreadable"] for c in hits)
+        readers = []
+        if not t["rls"]:
+            readers = ["anon"]
+        else:
+            for p in t["policies"].values():
+                if p["cmd"] not in ("select", "all") or p["using"] is None or is_false(p["using"]):
+                    continue
+                expr = p["using"].replace('"', "")
+                wide = bool(SIGNED_IN_ONLY.search(expr)) or not user_scoped(expr)
+                if wide:
+                    readers.append("anon" if p["roles"] & {"anon", "public"} and not SIGNED_IN_ONLY.search(expr) else "authenticated")
+                else:
+                    readers.append("owner")
+        if hidden:
+            sev, who = "low", "The API can't read the column, but the keys sit in the database as plain text (backups, logs, the dashboard, any service-role code)"
+        elif "anon" in readers:
+            sev, who = "critical", "Anyone with the public key can read every customer's key through the Supabase API"
+        elif "authenticated" in readers:
+            sev, who = "high", "Any signed-in user can read every customer's key through the Supabase API"
+        elif "owner" in readers:
+            sev, who = "medium", ("Each user's key is readable from the browser with their session, and every key sits in the database "
+                                  "as plain text: one policy mistake, leaked backup or service-role bug exposes all of them")
+        else:
+            sev, who = "low", "No policy reads the table today, but the keys sit in the database as plain text"
+        path, line, st = t["col_lines"].get(hits[0], (t["file"], t["line"], t["stmt"]))
+        find("PL-049", sev, t["name"], path, line, st,
+             f"Table {t['name']} keeps {', '.join(hits)} as plain text. {who}.", subject=",".join(hits))
 
 
 def join_guarded(expr):
