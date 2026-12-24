@@ -41,7 +41,8 @@ FIXES = {
               "INSERT policy for the people who may write history, and keep anon out unless the channel is meant to be public.",
     "PL-047": "Let only the payment webhook write paid state. Drop the user INSERT/UPDATE policy on that table, or revoke "
               "insert, update on it from anon and authenticated and grant update (only the columns users may edit), or add a "
-              "before insert or update trigger that keeps the paid columns unchanged unless auth.role() = 'service_role'. "
+              "before insert or update trigger that, unless auth.role() = 'service_role', sets the paid columns to the free "
+              "value on insert and keeps them unchanged on update. "
               "The webhook uses the service role, so it still writes. See https://patchlabs.dev/learn/lovable-payments-paid-access",
 }
 FIXES["PL-049"] = (
@@ -563,7 +564,7 @@ def analyze(files, paid_writes=None):
                 schema, t = norm(m.group(2))
                 fnm = re.search(rf"\bexecute\s+(?:function|procedure)\s+({NAME})\s*\(", st, re.I)
                 if schema == "public" and t in tables and re.search(r"\b(insert|update)\b", m.group(1), re.I) and fnm:
-                    tables[t]["triggers"].append(norm(fnm.group(1))[1])
+                    tables[t]["triggers"].append((norm(fnm.group(1))[1], {e.lower() for e in re.findall(r"\b(?:insert|update)\b", m.group(1), re.I)}))
             elif (m := GRANT_TABLE.match(st)):
                 writes = {"insert", "update"} if re.search(r"\ball\b", m.group(2), re.I) else \
                     {w.lower() for w in re.findall(r"\b(?:insert|update)\b", m.group(2), re.I)}
@@ -922,14 +923,28 @@ def paid_state(tables, paid_writes, find, functions):
         cols = sorted(paid_columns(tname, w["cols"], t["columns"]) & (set(t["columns"]) | set(w["cols"])))
         if not cols:
             continue
-        guard_fns = [fn_body(functions[f]["stmt"]) for f in t["triggers"] if f in functions]
-        if any(re.search(r"service_role|auth\s*\.\s*role\s*\(|current_user|session_user|request\.jwt", b, re.I)
-               or any(re.search(rf"\b(?:new|old)\s*\.\s*{re.escape(c)}\b", b, re.I) for c in cols) for b in guard_fns):
-            continue  # a before trigger that looks at the paid columns or the caller's role (an updated_at trigger does not count)
+        by_trigger = set()  # the commands a before trigger covers: looks at the paid columns or the caller's role (updated_at does not count)
+        for f, events in t["triggers"]:
+            b = fn_body(functions[f]["stmt"]) if f in functions else ""
+            if (re.search(r"service_role|auth\s*\.\s*role\s*\(|current_user|session_user|request\.jwt", b, re.I)
+                    or any(re.search(rf"\b(?:new|old)\s*\.\s*{re.escape(c)}\b", b, re.I) for c in cols)):
+                by_trigger |= events
+        if "update" in by_trigger and "insert" not in by_trigger:
+            # an update-only trigger leaves inserts open, unless sign-up already made the row and users can't delete it
+            seeded = any(re.search(r"\breturns\s+trigger\b", fn["stmt"], re.I)
+                         and re.search(rf"\binsert\s+into\s+(?:public\s*\.\s*)?\"?{re.escape(tname)}\b", fn["stmt"], re.I) for fn in functions.values())
+            can_delete = any(q["cmd"] in ("delete", "all") and not q["roles"] <= {"service_role", "postgres", "supabase_admin"}
+                             for q in t["policies"].values())
+            if seeded and not can_delete:
+                by_trigger.add("insert")
+        covered = t["guard"] | by_trigger
+        if {"insert", "update"} <= covered:
+            continue
         for pname, p in sorted(t["policies"].items()):
             if p["cmd"] not in ("insert", "update", "all") or p["roles"] <= {"service_role", "postgres", "supabase_admin"}:
                 continue
-            if ({"insert", "update"} if p["cmd"] == "all" else {p["cmd"]}) <= t["guard"]:
+            cmds = ({"insert", "update"} if p["cmd"] == "all" else {p["cmd"]}) - covered
+            if not cmds:
                 continue
             check = p["check"] if p["check"] is not None else p["using"]
             if check is None or is_false(check):
@@ -944,7 +959,7 @@ def paid_state(tables, paid_writes, find, functions):
             if pinned:
                 continue
             anon = bool(p["roles"] & {"anon", "public"}) and not SIGNED_IN_ONLY.search(check or "")
-            verb = {"insert": "insert", "update": "update", "all": "insert and update"}[p["cmd"]]
+            verb = " and ".join(sorted(cmds))
             who = "anyone with the public key" if anon else "a signed-in user"
             detail = (f"The payment webhook ({w['file']}) writes {', '.join(cols)} on {tname} with the service role, and policy "
                       f"\"{pname}\" lets {who} {verb} rows there with nothing pinning those columns, so a free user can mark "

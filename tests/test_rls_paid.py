@@ -26,6 +26,19 @@ OWN_UPDATE = ('create policy "Users update own profile" on public.profiles for u
               'using (auth.uid() = id) with check (auth.uid() = id);')
 
 
+KEEP_TIER = """
+create function public.keep_tier() returns trigger language plpgsql as $$
+begin
+  if auth.role() <> 'service_role' then new.membership_tier := old.membership_tier; end if;
+  return new;
+end $$;
+create trigger keep_tier before {} on public.profiles for each row execute function public.keep_tier();
+create policy "own insert" on public.profiles for insert to authenticated with check (auth.uid() = id);"""
+SEED = """
+create function public.handle_new_user() returns trigger language plpgsql security definer as $$
+begin insert into public.profiles (id) values (new.id); return new; end $$;"""
+
+
 def run(sql, webhook=WEBHOOK, fn="payments-webhook"):
     with tempfile.TemporaryDirectory() as d:
         os.makedirs(os.path.join(d, "supabase", "migrations"))
@@ -94,6 +107,18 @@ begin
 end $$;
 create trigger keep_tier before update on public.profiles for each row execute function public.keep_tier();""")
         self.assertEqual(f, [])
+
+    def test_update_only_trigger_leaves_insert_open(self):
+        _, f, _ = run(OWN_UPDATE + KEEP_TIER.format("update"))
+        self.assertEqual([x["table"] for x in f], ["profiles"])
+        self.assertIn("insert rows", f[0]["detail"])
+        self.assertEqual(run(OWN_UPDATE + KEEP_TIER.format("insert or update"))[1], [])
+
+    def test_update_only_trigger_is_enough_when_sign_up_makes_the_row(self):
+        sql = OWN_UPDATE + KEEP_TIER.format("update") + SEED
+        self.assertEqual(run(sql)[1], [])
+        gone = ' create policy "own delete" on public.profiles for delete to authenticated using (auth.uid() = id);'
+        self.assertEqual(len(run(sql + gone)[1]), 1)
 
     def test_updated_at_trigger_is_not_a_guard(self):
         _, f, _ = run(OWN_UPDATE + """
