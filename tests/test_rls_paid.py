@@ -72,6 +72,19 @@ class PaidStateTests(unittest.TestCase):
                       "grant update (display_name) on public.profiles to authenticated;")
         self.assertEqual(f, [])
 
+    def test_revoke_from_anon_only_is_not_a_guard(self):
+        _, f, _ = run(OWN_UPDATE + " revoke all on public.profiles from anon;")
+        self.assertEqual([x["id"] for x in f], ["PL-047"])
+
+    def test_table_update_granted_back_is_not_a_guard(self):
+        _, f, _ = run(OWN_UPDATE + " revoke all on public.profiles from anon, authenticated; "
+                      "grant select, update on public.profiles to authenticated;")
+        self.assertEqual([x["id"] for x in f], ["PL-047"])
+
+    def test_insert_revoke_does_not_guard_an_update_policy(self):
+        _, f, _ = run(OWN_UPDATE + " revoke insert on public.profiles from authenticated;")
+        self.assertEqual([x["id"] for x in f], ["PL-047"])
+
     def test_trigger_on_paid_column_is_a_guard(self):
         _, f, _ = run(OWN_UPDATE + """
 create function public.keep_tier() returns trigger language plpgsql as $$

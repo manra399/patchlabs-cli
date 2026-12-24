@@ -48,8 +48,9 @@ FIXES["PL-049"] = (
     "Don't keep a key someone can spend with as readable text. Put it in Supabase Vault (select vault.create_secret(key, "
     "name) from a security definer function or edge function, and store only the returned secret id in your table), or "
     "encrypt it in an edge function before saving (AES-GCM with a key in your function secrets) and decrypt only on the "
-    "server when you call the provider. Then stop the browser reading it: revoke select (the key column) on the table "
-    "from anon, authenticated, and show users only the last 4 characters. If the table was ever readable more widely, "
+    "server when you call the provider. Then drop the plain column. If it must stay for now, revoke select "
+    "on the whole table from anon, authenticated and grant select (only the safe columns) back: revoking one column does nothing "
+    "while the table grant stands. Show users only the last 4 characters. If the table was ever readable more widely, "
     "ask users to rotate those keys. See https://patchlabs.dev/findings/pl-049")
 RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 PERSONAL = re.compile(r"email|phone|address|dob|birth|ssn|passport", re.I)
@@ -395,6 +396,7 @@ def analyze(files, paid_writes=None):
         for line, st in statements(sql):
             if len(st) > MAX_STATEMENT:  # no real migration statement is this big; skipping keeps the scan cheap
                 continue
+            select_grants(st, tables)
             if (m := CREATE_TABLE.match(st)):
                 schema, t = norm(m.group(1))
                 if schema != "public" or (t in tables and re.search(r"\bif\s+not\s+exists\b", st[:m.end()], re.I)):
@@ -407,7 +409,7 @@ def analyze(files, paid_writes=None):
                          if (mm := COL_TYPE.match(p))}
                 tables[t] = {"name": t, "rls": False, "policies": {}, "columns": cols, "vector": vec, "file": path, "line": line, "stmt": st,
                              "guard": set(), "triggers": [], "types": types, "col_lines": {c: (path, line, st) for c in cols},
-                             "unreadable": set()}
+                             "select": set(API_ROLES), "select_cols": {r: set() for r in API_ROLES}}
             elif (m := ALTER_TABLE.match(st)):
                 schema, t = norm(m.group(1))
                 if schema != "public" or t not in tables:
@@ -562,23 +564,19 @@ def analyze(files, paid_writes=None):
                 fnm = re.search(rf"\bexecute\s+(?:function|procedure)\s+({NAME})\s*\(", st, re.I)
                 if schema == "public" and t in tables and re.search(r"\b(insert|update)\b", m.group(1), re.I) and fnm:
                     tables[t]["triggers"].append(norm(fnm.group(1))[1])
-            elif (m := COLUMN_REVOKE.match(st)):
-                sc, t = norm(m.group(2))
-                if sc == "public" and t in tables and {"authenticated", "anon"} <= {r.strip().strip('"').lower() for r in m.group(3).split(",")} | {"anon"}:
-                    tables[t]["unreadable"] |= {c.strip().strip('"').lower() for c in m.group(1).split(",")}
             elif (m := GRANT_TABLE.match(st)):
-                if re.search(r"\b(all|insert|update)\b", m.group(2), re.I):
-                    for nm in re.findall(NAME, m.group(3)):
-                        sc, t = norm(nm)
-                        if sc == "public" and t in tables and m.group(1).lower() == "revoke":
-                            tables[t]["guard"].add("revoke")
-                if not re.search(r"\b(all|select)\b", m.group(2), re.I):
-                    continue
-                if m.group(1).lower() == "revoke" and "authenticated" in m.group(4).lower():
+                writes = {"insert", "update"} if re.search(r"\ball\b", m.group(2), re.I) else \
+                    {w.lower() for w in re.findall(r"\b(?:insert|update)\b", m.group(2), re.I)}
+                if writes and "authenticated" in grant_roles(m.group(4)):  # a revoke from anon alone leaves signed-in users writing
                     for nm in re.findall(NAME, m.group(3)):
                         sc, t = norm(nm)
                         if sc == "public" and t in tables:
-                            tables[t]["unreadable"].add("*")
+                            if m.group(1).lower() == "revoke":
+                                tables[t]["guard"] |= writes
+                            else:
+                                tables[t]["guard"] -= writes
+                if not re.search(r"\b(all|select)\b", m.group(2), re.I):
+                    continue
                 roles = {r.strip().strip('"').lower() for r in re.sub(r"\b(with\s+grant\s+option|cascade|restrict)\b", "", m.group(4),
                                                                        flags=re.I).split(",")} & API_ROLES
                 for nm in re.findall(NAME, m.group(3)):
@@ -712,7 +710,44 @@ def analyze(files, paid_writes=None):
 
 
 COL_TYPE = re.compile(rf"\s*({IDENT})\s+((?:\w+\s*\.\s*)?\w+)", re.I)
-COLUMN_REVOKE = re.compile(rf"^revoke\s+(?:grant\s+option\s+for\s+)?(?:select|all)(?:\s+privileges)?\s*\(([^)]*)\)\s+on\s+(?:table\s+)?({NAME})\s+from\s+(.*)$", F)
+GRANT_ANY = re.compile(rf"^(grant|revoke)\s+(?:grant\s+option\s+for\s+)?(.+?)\s+on\s+(?:(all\s+tables\s+in\s+schema\s+(?:\w+|\"\w+\"))|"
+                       rf"(?:table\s+)?((?:{NAME})(?:\s*,\s*{NAME})*))\s+(?:to|from)\s+(.*)$", F)
+SELECT_PRIV = re.compile(r"^(?:select|all)(?:\s+privileges)?\s*(?:\((.*)\))?$", F)
+
+
+def grant_roles(text):
+    """The API roles named in the TO/FROM list of a GRANT or REVOKE."""
+    text = re.sub(r"\b(with\s+grant\s+option|granted\s+by\s+\S+|cascade|restrict)\b", "", text, flags=re.I)
+    return {r.strip().strip('"').lower() for r in text.split(",")} & API_ROLES
+
+
+def select_grants(st, tables):
+    """Track who may SELECT what. Supabase grants SELECT on the whole table to anon and authenticated, and Postgres
+    ignores a column REVOKE while that table grant stands: only revoking the table's SELECT, then granting the safe
+    columns back, hides a column."""
+    m = GRANT_ANY.match(st)
+    if not m:
+        return
+    roles, giving = grant_roles(m.group(5)), m.group(1).lower() == "grant"
+    if m.group(3):
+        hit = list(tables.values()) if re.search(r"\bpublic\b", m.group(3), re.I) else []
+    else:
+        hit = [tables[t] for sc, t in map(norm, re.findall(NAME, m.group(4))) if sc == "public" and t in tables]
+    for item in split_top(m.group(2)):
+        p = SELECT_PRIV.match(item.strip())
+        if not p:
+            continue
+        cols = None if p.group(1) is None else {c.strip().strip('"').lower() for c in p.group(1).split(",")}
+        for t in hit:
+            for r in roles:
+                if cols is None:
+                    (t["select"].add if giving else t["select"].discard)(r)
+                    if not giving:
+                        t["select_cols"][r].clear()  # revoking the table privilege also drops its column grants
+                elif giving:
+                    t["select_cols"][r] |= cols
+                else:
+                    t["select_cols"][r] -= cols
 PROVIDERS = (r"openai|open_ai|anthropic|claude|gemini|google_ai|googleai|google|groq|mistral|cohere|deepseek|openrouter|perplexity|xai|grok|"
              r"together|fireworks|replicate|huggingface|hugging_face|hf|elevenlabs|eleven_labs|assemblyai|deepgram|stability|runway|fal|"
              r"stripe|paddle|lemonsqueezy|polar|github|gitlab|bitbucket|vercel|netlify|slack|discord|telegram|twilio|sendgrid|resend|"
@@ -746,19 +781,24 @@ def stored_keys(tables, files, find, user_scoped):
                                                  sql, re.I)]
         if not hits:
             continue
-        hidden = "*" in t["unreadable"] or all(c in t["unreadable"] for c in hits)
+        can = {r for r in API_ROLES if r in t["select"] or t["select_cols"][r] & set(hits)}
+        hidden = not can
         readers = []
         if not t["rls"]:
-            readers = ["anon"]
+            readers = ["anon" if "anon" in can else "authenticated"]
         else:
             for p in t["policies"].values():
                 if p["cmd"] not in ("select", "all") or p["using"] is None or is_false(p["using"]):
                     continue
                 expr = p["using"].replace('"', "")
                 wide = bool(SIGNED_IN_ONLY.search(expr)) or not user_scoped(expr)
-                if wide:
-                    readers.append("anon" if p["roles"] & {"anon", "public"} and not SIGNED_IN_ONLY.search(expr) else "authenticated")
-                else:
+                if wide and "anon" in can and p["roles"] & {"anon", "public"} and not SIGNED_IN_ONLY.search(expr):
+                    readers.append("anon")
+                elif "authenticated" not in can:
+                    continue
+                elif wide and p["roles"] & {"authenticated", "public"}:
+                    readers.append("authenticated")
+                elif not wide:
                     readers.append("owner")
         if hidden:
             sev, who = "low", "The API can't read the column, but the keys sit in the database as plain text (backups, logs, the dashboard, any service-role code)"
@@ -877,7 +917,7 @@ def paid_state(tables, paid_writes, find, functions):
     from .paidstate import paid_columns
     for tname, w in sorted(paid_writes.items()):
         t = tables.get(tname)
-        if not t or not t["rls"] or t["guard"]:
+        if not t or not t["rls"] or {"insert", "update"} <= t["guard"]:
             continue  # no RLS is PL-008's finding; a trigger, revoke or column grant is a guard we do not second-guess
         cols = sorted(paid_columns(tname, w["cols"], t["columns"]) & (set(t["columns"]) | set(w["cols"])))
         if not cols:
@@ -888,6 +928,8 @@ def paid_state(tables, paid_writes, find, functions):
             continue  # a before trigger that looks at the paid columns or the caller's role (an updated_at trigger does not count)
         for pname, p in sorted(t["policies"].items()):
             if p["cmd"] not in ("insert", "update", "all") or p["roles"] <= {"service_role", "postgres", "supabase_admin"}:
+                continue
+            if ({"insert", "update"} if p["cmd"] == "all" else {p["cmd"]}) <= t["guard"]:
                 continue
             check = p["check"] if p["check"] is not None else p["using"]
             if check is None or is_false(check):

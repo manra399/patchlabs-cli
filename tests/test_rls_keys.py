@@ -43,8 +43,33 @@ class StoredKeys(unittest.TestCase):
                'alter table public.profiles add column if not exists github_access_token text;')
         self.assertEqual([x["severity"] for x in run(sql)], ["medium"])
 
-    def test_column_revoked_is_low(self):
+    def test_column_revoke_alone_changes_nothing(self):
+        # Postgres ignores a column REVOKE while the role holds SELECT on the whole table (Supabase's default grant)
         f = run(BASE + OWNER + "\nrevoke select (openai_api_key) on public.user_settings from anon, authenticated;")
+        self.assertEqual(f[0]["severity"], "medium")
+        f = run(BASE + 'create policy "pub" on public.user_settings for select using (true);'
+                "\nrevoke select (openai_api_key) on public.user_settings from anon, authenticated;")
+        self.assertEqual(f[0]["severity"], "critical")
+
+    def test_table_revoke_then_safe_columns_is_low(self):
+        f = run(BASE + OWNER + "\nrevoke select on public.user_settings from anon, authenticated;"
+                "\ngrant select (id, user_id, theme) on public.user_settings to authenticated;")
+        self.assertEqual(f[0]["severity"], "low")
+
+    def test_key_column_or_whole_table_granted_back(self):
+        for back in ("grant select (id, openai_api_key) on public.user_settings to authenticated;",
+                     "grant select on public.user_settings to authenticated;",
+                     "grant select, update (theme) on public.user_settings to authenticated;"):
+            f = run(BASE + OWNER + "\nrevoke all on public.user_settings from anon, authenticated;\n" + back)
+            self.assertEqual(f[0]["severity"], "medium", back)
+
+    def test_revoke_from_anon_only(self):
+        sql = BASE + 'create policy "pub" on public.user_settings for select using (true);'
+        self.assertEqual(run(sql + "\nrevoke select on public.user_settings from anon;")[0]["severity"], "high")
+        self.assertEqual(run(sql + "\nrevoke select on public.user_settings from authenticated;")[0]["severity"], "critical")
+
+    def test_revoke_on_all_tables_in_schema(self):
+        f = run(BASE + OWNER + "\nrevoke all on all tables in schema public from anon, authenticated;")
         self.assertEqual(f[0]["severity"], "low")
 
     def test_quiet_cases(self):
