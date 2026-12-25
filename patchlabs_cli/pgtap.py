@@ -14,6 +14,7 @@ SCOPED = r"auth\.(uid|jwt|email)\(\)|current_user|session_user|current_setting|i
 SIGNED_IN = r"auth\.uid\(\) IS NOT NULL|auth\.role\(\) = 'authenticated'"
 NOT_ENCODED = {
     "PL-003": "row level security is on with no policies, so nobody reaches the table through the API; that may be on purpose",
+    "PL-012": "needs a second signed-in user's write to show; try the two-user check on https://patchlabs.dev/findings/pl-012",
     "PL-038": "needs two signed-in users to show; the hosted check runs that test",
 }
 

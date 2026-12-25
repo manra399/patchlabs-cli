@@ -12,6 +12,7 @@ TITLES = {"PL-001": "Anyone with the public key can read personal data", "PL-002
           "PL-003": "Row level security is on but the table has no policies", "PL-004": "UPDATE policy without WITH CHECK",
           "PL-005": "Policy is always true", "PL-006": "SECURITY DEFINER function exposure", "PL-007": "Public storage bucket",
           "PL-008": "Row level security is not enabled",
+          "PL-012": "Strangers can change or delete other people's rows",
           "PL-014": "View skips row level security", "PL-038": "Any signed-in user can add themselves to any team",
           "PL-041": "AI document search skips row level security",
           "PL-045": "Realtime channels open to every user, with stored messages replayable",
@@ -53,6 +54,10 @@ FIXES["PL-049"] = (
     "on the whole table from anon, authenticated and grant select (only the safe columns) back: revoking one column does nothing "
     "while the table grant stands. Show users only the last 4 characters. If the table was ever readable more widely, "
     "ask users to rotate those keys. See https://patchlabs.dev/findings/pl-049")
+FIXES["PL-012"] = (
+    "Scope the write to the row's owner: for update, using ((select auth.uid()) = user_id) with check ((select auth.uid()) = "
+    "user_id); for delete, using ((select auth.uid()) = user_id). For shared rows, check membership of that team instead. "
+    "Use your own owner column if it isn't user_id. See https://patchlabs.dev/findings/pl-012")
 RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 PERSONAL = re.compile(r"email|phone|address|dob|birth|ssn|passport", re.I)
 IDENT = r'(?:"[^"]+"|[A-Za-z_][\w$]*)'
@@ -93,6 +98,12 @@ CALL = re.compile(r"\b([A-Za-z_][\w$]*(?:\s*\.\s*[A-Za-z_][\w$]*)?)\s*\(")
 HARMLESS_CALLS = {"coalesce", "lower", "upper", "trim", "now", "auth.uid", "auth.jwt", "auth.role", "auth.email", "nullif", "cast",
                   "in", "and", "or", "not", "check", "using"}
 JOIN_GUARD = re.compile(r"\bselect\b|\bexists\b|invit|\brole\b|admin|owner", re.I)
+
+# PL-012: "is anyone signed in?" in the forms people write it, including the (select auth.uid()) spelling
+SIGNED_IN_TEST = re.compile(r"\(?\s*(?:select\s+)?auth\s*\.\s*uid\s*\(\s*\)\s*(?:as\s+\w+\s*)?\)?\s+is\s+not\s+null|"
+                            r"\(?\s*(?:select\s+)?auth\s*\.\s*role\s*\(\s*\)\s*(?:as\s+\w+\s*)?\)?\s*=\s*'authenticated'(?:\s*::\s*text)?", re.I)
+RESTRICTIVE = re.compile(r"\bas\s+restrictive\b", re.I)
+AUTH_USERS_REF = re.compile(r"\breferences\s+auth\s*\.\s*users\b", re.I)
 
 
 # ---- SQL scanning ------------------------------------------------------------------------------------------------
@@ -566,8 +577,8 @@ def analyze(files, paid_writes=None):
                 if schema == "public" and t in tables and re.search(r"\b(insert|update)\b", m.group(1), re.I) and fnm:
                     tables[t]["triggers"].append((norm(fnm.group(1))[1], {e.lower() for e in re.findall(r"\b(?:insert|update)\b", m.group(1), re.I)}))
             elif (m := GRANT_TABLE.match(st)):
-                writes = {"insert", "update"} if re.search(r"\ball\b", m.group(2), re.I) else \
-                    {w.lower() for w in re.findall(r"\b(?:insert|update)\b", m.group(2), re.I)}
+                writes = {"insert", "update", "delete"} if re.search(r"\ball\b", m.group(2), re.I) else \
+                    {w.lower() for w in re.findall(r"\b(?:insert|update|delete)\b", m.group(2), re.I)}
                 if writes and "authenticated" in grant_roles(m.group(4)):  # a revoke from anon alone leaves signed-in users writing
                     for nm in re.findall(NAME, m.group(3)):
                         sc, t = norm(nm)
@@ -632,6 +643,7 @@ def analyze(files, paid_writes=None):
             continue
         if not t["policies"]:
             find("PL-003", "low", t["name"], t["file"], t["line"], t["stmt"], "Nobody can read or write it through the API; the app may be broken.")
+        always_true = set()  # policies reported as PL-005
         for pname, p in t["policies"].items():
             anon = bool(p["roles"] & {"anon", "public"})
             reads = p["cmd"] in ("select", "all")
@@ -647,11 +659,13 @@ def analyze(files, paid_writes=None):
                     flagged = True
             if not flagged and (is_true(p["using"]) or is_true(p["check"])):
                 writes = p["cmd"] != "select"
+                always_true.add(pname)
                 find("PL-005", "high" if writes and anon else "medium" if writes else "low", t["name"], p["file"], p["line"], p["stmt"],
                      "Anyone it applies to can " + ("change rows." if writes else "read every row."), subject=pname)
             if p["cmd"] == "update" and p["check"] is None:
                 find("PL-004", "medium", t["name"], p["file"], p["line"], p["stmt"],
                      "Without WITH CHECK the USING rule decides what a row may be changed into.", subject=pname)
+        open_writes(t, find, user_scoped, always_true)
     for pname, p in rt_policies.items():
         rt_policy_finding(p, pname, find)
     personal_cols = {n: [c for c in t["columns"] if PERSONAL.search(c)] for n, t in tables.items()}
@@ -708,6 +722,41 @@ def analyze(files, paid_writes=None):
         find("PL-007", "medium", None, path, line, st, f"Bucket {name or '(unnamed)'} serves its files to anyone with the link.", subject=name)
     findings.sort(key=lambda x: (RANK[x["severity"]], x["id"], x["file"], x["line"]))
     return out_tables, findings
+
+
+def open_writes(t, find, user_scoped, reported):
+    """PL-012: an UPDATE, DELETE or ALL policy that every signed-in account passes, on a table whose rows belong to
+    someone. Only rules we can read in full count: one that calls another function or runs a subquery is left alone."""
+    owned = AUTH_USERS_REF.search(t["stmt"]) or any(MEMBER_USER_COL.match(c) or TENANT_COL.match(c) or OWNER_COL.match(c) for c in t["columns"])
+    if not owned:
+        return
+
+    def anyone_signed_in(expr):
+        if expr is None or is_false(expr):
+            return False
+        rest = SIGNED_IN_TEST.sub(" ", expr)
+        return not (user_scoped(rest) or re.search(r"\bselect\b|service_role", rest, re.I)
+                    or any(re.sub(r"\s", "", c).lower() not in HARMLESS_CALLS for c in CALL.findall(rest)))
+
+    def for_signed_in(p):
+        return bool(p["roles"] & {"authenticated", "public"})
+    limits = {p["cmd"] for p in t["policies"].values() if RESTRICTIVE.search(p["stmt"]) and for_signed_in(p)}
+    readable = any(p["cmd"] in ("select", "all") and for_signed_in(p) and anyone_signed_in(p["using"])
+                   and not RESTRICTIVE.search(p["stmt"]) for p in t["policies"].values()) and not limits & {"select", "all"}
+    for pname, p in t["policies"].items():
+        if RESTRICTIVE.search(p["stmt"]) or not for_signed_in(p) or not anyone_signed_in(p["using"]):
+            continue
+        if pname in reported:
+            continue  # always true: PL-005 already says anyone it applies to can change rows
+        can = [w for w in ("update", "delete") if p["cmd"] in (w, "all") and w not in t["guard"] and not limits & {w, "all"}]
+        if not can:
+            continue
+        verb = " and ".join({"update": "change", "delete": "delete"}[w] for w in can)
+        note = ("Signed-in users can also read those rows, so a request can pick any of them." if readable else
+                "Postgres applies the SELECT policies too when a request filters rows, so today this reaches rows the caller can also read; "
+                "it opens fully as soon as reading is widened.")
+        find("PL-012", "high" if readable else "medium", t["name"], p["file"], p["line"], p["stmt"],
+             f"Every signed-in account can {verb} other people's rows: the rule never compares the row with the caller. {note}", subject=pname)
 
 
 COL_TYPE = re.compile(rf"\s*({IDENT})\s+((?:\w+\s*\.\s*)?\w+)", re.I)

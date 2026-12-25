@@ -47,12 +47,13 @@ when `PATCHLABS_NO_ASK=1` is set.
 | PL-006 | high, medium | A `SECURITY DEFINER` function with no fixed `search_path`, or callable by `anon` | SECURITY DEFINER function exposure |
 | PL-007 | medium | A public storage bucket | Public storage bucket |
 | PL-008 | critical, high | Row level security not enabled on a public table | Row level security is not enabled |
+| PL-012 | high, medium | An UPDATE, DELETE or ALL policy that any signed-in account passes (`auth.uid() is not null`, `auth.role() = 'authenticated'`) on a table whose rows belong to someone; medium when signed-in users can't also read those rows | Strangers can change or delete other people's rows |
 | PL-014 | critical, high, medium | A view in `public` without `security_invoker`, or a materialized view, still selectable by `anon` or `authenticated` | View skips row level security |
 | PL-038 | critical, high | A membership table (team, org, workspace, tenant) that other tables' policies trust, where a signed-in user can insert their own row or change its team id: inserting (my id, your team id) makes every "is the caller a member" policy say yes. Critical when the tables behind it hold personal columns | Any signed-in user can add themselves to any team |
 | PL-041 | critical, high | A `security definer` function that runs a pgvector similarity search (`<=>`, `<#>`, `<->`) over a per-user table with an embedding column, without `auth.uid()` in its body (a user id taken as a parameter, even one defaulting to `auth.uid()`, does not count). Critical when `anon` can call it, high when only signed-in users can; not flagged for shared knowledge bases or service-role-only functions. A vector table with RLS off is a critical PL-008 | AI document search skips row level security |
 | PL-045 | high, medium, low | A policy on `realtime.messages` with no channel check (no `realtime.topic()`, no helper function or subquery): anyone it applies to joins every private channel and, since Realtime Replay went GA on 11 Dec 2026, replays up to 100 stored messages per channel from the last 72 hours. High when `anon` can read, medium for any signed-in user (anonymous sign-ins count); an INSERT policy that lets anyone store messages (persistence) in every channel is medium for `anon`, low for signed-in users. Presence-only and broadcast-only send policies are not flagged | Realtime channels open to every user, with stored messages replayable |
 
-The SQL checks (PL-001 to PL-008, PL-014, PL-038, PL-041 and PL-045) read the text of the Supabase `*.sql` files in the repository (see Limits), except dependency and build
+The SQL checks (PL-001 to PL-008, PL-012, PL-014, PL-038, PL-041 and PL-045) read the text of the Supabase `*.sql` files in the repository (see Limits), except dependency and build
 folders such as `node_modules` and `dist`. They do not run the SQL and do not test anything.
 Migrations are read in order, one project folder at a time.
 
@@ -94,7 +95,7 @@ supabase test db
   name, so renaming a leaky policy does not pass the test.
 - `--pin-policies` also fails when a table's policy names differ from the migrations (`policies_are`), to catch
   policies changed in the dashboard. Regenerate after you add tables or policies.
-- Findings that need two signed-in users to show (PL-038) or that may be on purpose (PL-003) are listed at the top of
+- Findings that need two signed-in users to show (PL-012, PL-038) or that may be on purpose (PL-003) are listed at the top of
   the file, not tested.
 
 The tests read the catalog (policies, grants, function settings, bucket flags). They do not sign in as two users. CI
