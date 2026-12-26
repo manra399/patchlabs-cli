@@ -87,8 +87,8 @@ ALTER_VIEW = re.compile(rf"^alter\s+(materialized\s+)?view\s+(?:if\s+exists\s+)?
 DROP_VIEW = re.compile(r"^drop\s+(?:materialized\s+)?view\s+(?:if\s+exists\s+)?", F)
 GRANT_TABLE = re.compile(rf"^(grant|revoke)\s+(?:grant\s+option\s+for\s+)?((?:all|select|insert|update|delete|truncate|references|trigger)"
                          rf"(?:\s+privileges)?(?:\s*,\s*\w+)*)\s+on\s+(?:table\s+)?((?:{NAME})(?:\s*,\s*{NAME})*)\s+(?:to|from)\s+(.*)$", F)
-INVOKER_ON = re.compile(r"\bsecurity_invoker\b\s*(?:=\s*'?(?:true|on|1|yes)'?\s*)?(?=,|\)|$)", re.I)
-INVOKER_OFF = re.compile(r"\bsecurity_invoker\b\s*=\s*'?(?:false|off|0|no)'?", re.I)
+INVOKER_ON = re.compile(r"\bsecurity_invoker\b\"?\s*(?:=\s*'?(?:true|on|1|yes)'?\s*)?(?=,|\)|$)", re.I)
+INVOKER_OFF = re.compile(r"\bsecurity_invoker\b\"?\s*=\s*'?(?:false|off|0|no)'?", re.I)
 FROM_REL = re.compile(rf"\b(?:from|join)\s+(?:only\s+)?({NAME})", re.I)
 API_ROLES = {"anon", "authenticated"}
 TENANT_COL = re.compile(r"^(?:org|orgs|organization|organisation|team|tenant|workspace|company|account|project|group|club|household|"
@@ -387,11 +387,90 @@ def returned_personal(st, head, body, returns, reads, personal_cols):
     return sorted({c for t in reads for c in personal_cols.get(t, []) if re.search(rf"\b{re.escape(c)}\b", body, re.I)})
 
 
+# Postgres passes UPDATE and DELETE on a simple view through to its table, with the view owner's rights. "Simple" is the
+# documented rule: one relation in FROM, and none of these at the top level of the query.
+NOT_SIMPLE = re.compile(r"\b(?:distinct|group\s+by|having|limit|offset|fetch|union|intersect|except|window|over|join)\b|"
+                        r"\b(?:count|sum|avg|min|max|array_agg|string_agg|jsonb?_agg|jsonb?_object_agg|bool_and|bool_or|every|"
+                        r"unnest|generate_series|jsonb?_array_elements(?:_text)?|jsonb?_each(?:_text)?|regexp_split_to_table)\s*\(", re.I)
+VIEW_WRITES = {"update", "delete"}
+# Both run on short statements with single spaces (see squeeze), so matching stays cheap.
+ALL_TABLES = re.compile(r"^(grant|revoke) (?:grant option for )?(.+?) on all tables in schema (.+?) (?:to|from) (.*)$", F)
+DEFAULT_TABLE_PRIVS = re.compile(r"^alter default privileges\b(.*?) (grant|revoke) (?:grant option for )?(.+?) on tables (?:to|from) (.*)$", F)
+INSTEAD_OF = re.compile(rf"^create (?:or replace )?(?:trigger {IDENT} instead of (?:insert|update|delete)(?: or (?:insert|update|delete))* on|"
+                        rf"rule {IDENT} as on (?:insert|update|delete) to) ({NAME})", F)
+
+
+def squeeze(st):
+    return " ".join(st.split()) if len(st) <= 4000 else ""
+
+
+def view_target(body):
+    """(base table or view, column names an UPDATE can set) when Postgres would pass writes on this view through, else None.
+    Only plain column references are listed, and "*" stands for every column."""
+    flat, depth, out, i = body.strip().rstrip(";"), 0, [], 0
+    while i < len(flat):  # keep only the top level: subqueries and function arguments don't decide this
+        c = flat[i]
+        if c == "'":
+            i = quoted_end(flat, i)
+            out.append("''")
+            continue
+        if c == '"':
+            j = quoted_end(flat, i)
+            if depth == 0:
+                out.append(flat[i:j])
+            i = j
+            continue
+        if c == "(":
+            if depth == 0:
+                out.append("(")
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                out.append(")")
+        elif depth == 0:
+            out.append(c)
+        i += 1
+    top = " ".join("".join(out).split())
+    m = re.match(rf"select (.*?) from (?:only )?({NAME})(.*)$", top, F)
+    if not m or NOT_SIMPLE.search(re.sub(r'"[^"]*"', '""', top)):
+        return None
+    if "," in re.split(r"\bwhere\b|\border\s+by\b", m.group(3), maxsplit=1, flags=re.I)[0]:  # from a, b
+        return None
+    schema, base = norm(m.group(2))
+    if schema != "public":
+        return None
+    cols = set()
+    for item in m.group(1).split(","):
+        if re.fullmatch(rf"\s*(?:{IDENT}\s*\.\s*)?\*\s*", item):
+            cols.add("*")
+        elif (c := re.fullmatch(rf"\s*(?:{IDENT}\s*\.\s*)?({IDENT})(?:\s+(?:as\s+)?{IDENT})?\s*", item, re.I)):
+            cols.add(c.group(1).strip('"').lower())
+    return base, cols
+
+
+def table_privs(text):
+    """The write privileges (of UPDATE and DELETE) and whether SELECT is named in a GRANT or REVOKE list."""
+    if "(" in text:  # column grants: not tracked for views
+        return set(), False
+    every = bool(re.search(r"\ball\b", text, re.I))
+    return {w for w in VIEW_WRITES if every or re.search(rf"\b{w}\b", text, re.I)}, every or bool(re.search(r"\bselect\b", text, re.I))
+
+
+def apply_view_grant(v, granting, writes, select, roles):
+    op = set.__or__ if granting else set.__sub__
+    if select:
+        v["roles"] = op(v["roles"], roles)
+    for w in writes:
+        v[w] = op(v[w], roles)
+
+
 def analyze(files, paid_writes=None):
     """files: [(path, sql)] in migration order. paid_writes: {table: {"cols", "file", "line"}} from
     paidstate.webhook_writes(), for PL-047. Returns (tables, findings)."""
     tables, functions, buckets, findings, views = {}, {}, [], [], {}
     default_exec = {"public": set(DEFAULT_FN_EXEC)}
+    default_view = {"roles": set(API_ROLES), "update": set(API_ROLES), "delete": set(API_ROLES)}  # what a new view grants
     fn_defs = {}  # (schema, name) -> function; `functions` keys by bare name, preferring public
     rt_policies = {}  # policies on realtime.messages, which decide who joins private channels and replays stored messages
 
@@ -409,6 +488,14 @@ def analyze(files, paid_writes=None):
             if len(st) > MAX_STATEMENT:  # no real migration statement is this big; skipping keeps the scan cheap
                 continue
             select_grants(st, tables)
+            if (m := INSTEAD_OF.match(squeeze(st))) and norm(m.group(1))[1] in views:
+                views[norm(m.group(1))[1]]["target"] = None  # its own trigger or rule decides what a write does
+            if (m := ALL_TABLES.match(squeeze(st))) and "public" in {x.strip().strip('"').lower() for x in m.group(3).split(",")}:
+                for v in views.values():  # "all tables" includes views
+                    apply_view_grant(v, m.group(1).lower() == "grant", *table_privs(m.group(2)), grant_roles(m.group(4)))
+            elif (m := DEFAULT_TABLE_PRIVS.match(squeeze(st))) and re.search(r"\bin schema \"?public\b", m.group(1), re.I) \
+                    and not re.search(r"\bfor (?:role|user) (?!\"?postgres\b)", m.group(1), re.I):  # migrations run as postgres
+                apply_view_grant(default_view, m.group(2).lower() == "grant", *table_privs(m.group(3)), grant_roles(m.group(4)))
             if (m := CREATE_TABLE.match(st)):
                 schema, t = norm(m.group(1))
                 if schema != "public" or (t in tables and re.search(r"\bif\s+not\s+exists\b", st[:m.end()], re.I)):
@@ -550,8 +637,11 @@ def analyze(files, paid_writes=None):
                 asm = re.search(r"\bas\b", rest, re.I)
                 head, body = (rest[:asm.start()], rest[asm.end():]) if asm else (rest, "")
                 opts = re.search(r"\bwith\s*\(([^)]*)\)", head, re.I)
+                # "or replace" on an existing view keeps its grants; a new view starts from the defaults
+                grants = views[v] if v in views and re.match(r"create\s+or\s+replace\b", st, re.I) else default_view
                 views[v] = {"mat": bool(m.group(1)), "invoker": bool(opts and INVOKER_ON.search(opts.group(1))),
-                            "roles": set(API_ROLES), "bases": {norm(b)[1] for b in FROM_REL.findall(body) if norm(b)[0] == "public"},
+                            "target": None if m.group(1) else view_target(body), "body": body,
+                            **{k: set(grants[k]) for k in ("roles", "update", "delete")}, "bases": {norm(b)[1] for b in FROM_REL.findall(body) if norm(b)[0] == "public"},
                             "file": path, "line": line, "stmt": st}
             elif (m := ALTER_VIEW.match(st)):
                 v = norm(m.group(2))[1]
@@ -587,14 +677,12 @@ def analyze(files, paid_writes=None):
                                 tables[t]["guard"] |= writes
                             else:
                                 tables[t]["guard"] -= writes
-                if not re.search(r"\b(all|select)\b", m.group(2), re.I):
-                    continue
                 roles = {r.strip().strip('"').lower() for r in re.sub(r"\b(with\s+grant\s+option|cascade|restrict)\b", "", m.group(4),
                                                                        flags=re.I).split(",")} & API_ROLES
                 for nm in re.findall(NAME, m.group(3)):
                     v = norm(nm)[1]
                     if v in views:
-                        views[v]["roles"] = (views[v]["roles"] | roles) if m.group(1).lower() == "grant" else (views[v]["roles"] - roles)
+                        apply_view_grant(views[v], m.group(1).lower() == "grant", *table_privs(m.group(2)), roles)
             elif (m := BUCKET_INSERT.match(st)):
                 cols = [x.strip().strip('"').lower() for x in m.group(1).split(",")]
                 if "public" in cols:
@@ -698,6 +786,20 @@ def analyze(files, paid_writes=None):
         detail = (f"Function {name} runs as its owner and searches {', '.join(hit)} (embeddings) but {how}, "
                   f"so {' and '.join(callers)} callers can get other users' chunks; what the caller sends is the only scope")
         find("PL-041", "critical" if "anon" in callers else "high", hit[0], f["file"], f["line"], f["stmt"], detail + ".", subject=name)
+    def writable(v, seen=()):
+        """(table, columns, roles that can update, roles that can delete) for writes that pass through v as its owner."""
+        if not v["target"] or v["invoker"] or v["mat"] or user_scoped(v["body"]):
+            return None
+        base, cols = v["target"]
+        if base in tables:
+            known = set(tables[base]["columns"])
+            cols = known if "*" in cols else cols & known
+            return base, cols, (v["update"] & v["roles"]) if cols else set(), v["delete"] & v["roles"]
+        if base in views and base not in seen:  # a view on a simple owner-rights view passes writes down too
+            inner = writable(views[base], (*seen, base))
+            return inner and (inner[0], cols, (v["update"] & v["roles"]) if cols and inner[1] else set(), v["delete"] & v["roles"])
+        return None
+
     for name, v in views.items():
         if (v["invoker"] and not v["mat"]) or not v["roles"]:
             continue
@@ -713,6 +815,19 @@ def analyze(files, paid_writes=None):
             detail += "; it skips the policies on " + ", ".join(guarded)
         if personal:
             detail += "; personal columns: " + ", ".join(personal)
+        if (w := writable(v)) and (w[2] or w[3]):
+            base, _, upd, dele = w
+            can = [(verb, roles) for verb, roles in (("change", upd), ("delete", dele)) if roles]
+            if upd == dele:
+                can = [("change and delete", upd)]
+            detail += ". It is also writable: " + " and ".join(f"{' and '.join(sorted(r))} can {verb}" for verb, r in can) + \
+                      f" rows of {base} through it"
+            if tables[base]["rls"]:
+                detail += ", whatever its policies say"
+                if "anon" in upd | dele:
+                    sev = "critical"
+            detail += (". Granting only select doesn't stop this, because Supabase's long-standing defaults already gave them the rest; "
+                       f"if the view is public on purpose, run: revoke insert, update, delete on public.{name} from anon, authenticated")
         find("PL-014", sev, name, v["file"], v["line"], v["stmt"], detail + ".")
     team_joins(tables, functions, find)
     stored_keys(tables, files, find, user_scoped)
@@ -775,7 +890,9 @@ def select_grants(st, tables):
     """Track who may SELECT what. Supabase grants SELECT on the whole table to anon and authenticated, and Postgres
     ignores a column REVOKE while that table grant stands: only revoking the table's SELECT, then granting the safe
     columns back, hides a column."""
-    m = GRANT_ANY.match(st)
+    if not re.match(r"(?:grant|revoke)\b", st, re.I):
+        return
+    m = GRANT_ANY.match(" ".join(st.split()))  # single spaces, or a long run of them backtracks for minutes
     if not m:
         return
     roles, giving = grant_roles(m.group(5)), m.group(1).lower() == "grant"
