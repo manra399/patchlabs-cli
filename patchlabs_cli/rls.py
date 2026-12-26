@@ -78,7 +78,7 @@ GRANT_FUNCTION = re.compile(rf"^grant\s+(?:execute|all)(?:\s+privileges)?\s+on\s
                             r".*?\bto\s+(.*)$", F)
 BUCKET_INSERT = re.compile(r"^insert\s+into\s+storage\s*\.\s*buckets\s*\(([^)]*)\)\s*values\s*(.*)$", F)
 BUCKET_UPDATE = re.compile(r"^update\s+storage\s*\.\s*buckets\s+set\s+(.*?)\bpublic\s*=\s*true\b(.*)$", F)
-USER_SCOPED = re.compile(r"auth\s*\.\s*(?:uid|jwt|email)\s*\(\s*\)|current_user|session_user|current_setting|is_member|has_role", re.I)
+USER_SCOPED = re.compile(r"\"?auth\"?\s*\.\s*\"?(?:uid|jwt|email)\"?\s*\(\s*\)|current_user|session_user|current_setting|is_member|has_role", re.I)
 SIGNED_IN_ONLY = re.compile(r"auth\s*\.\s*role\s*\(\s*\)\s*=\s*'authenticated'|auth\s*\.\s*uid\s*\(\s*\)\s+is\s+not\s+null", re.I)
 
 CREATE_VIEW = re.compile(rf"^create\s+(?:or\s+replace\s+)?(?:(?:temporary|temp)\s+)?(?:recursive\s+)?(materialized\s+)?view\s+"
@@ -254,8 +254,25 @@ def snippet(stmt):
     return s if len(s) <= 240 else s[:237] + "..."
 
 
+# auth.role() = 'service_role', also as (select auth.role() as role) = 'service_role'::text
+SERVICE_TEST = re.compile(r"\bauth\s*\.\s*role\s*\(\s*\)\s*(?:as\s+\w+\s*)?\)*\s*=\s*\(*\s*'service_role'", re.I)
+PLATFORM_SCHEMAS = {"pg_catalog", "auth", "storage", "realtime", "extensions", "net", "vault", "cron"}
+ASKS_CALLER = re.compile(r"(?:is|has|can|my|user|current|check|owns|belongs)_", re.I)  # is_staff(), has_access(), can_edit() ...
+SERVER_ROLES = {"service_role", "postgres", "supabase_admin"}
+PLAIN_QUOTED = re.compile(r'"([a-z_][a-z0-9_]*)"')
+
+
+def unquote(expr):
+    """pg_dump writes auth.uid() as "auth"."uid"(); drop quotes that change nothing so both spellings read the same."""
+    return expr if expr is None else PLAIN_QUOTED.sub(r"\1", expr)
+
+
 def is_false(expr):
-    return expr is not None and re.sub(r"[\s()]", "", expr).lower() in ("false", "1=0", "'f'", "false::boolean")
+    """No request with the public key or a user's session passes: the rule is false, or requires the service role."""
+    if expr is None:
+        return False
+    return (re.sub(r"[\s()]", "", expr).lower() in ("false", "1=0", "'f'", "false::boolean")
+            or bool(SERVICE_TEST.search(expr) and not re.search(r"\b(?:or|not|case|coalesce)\b", expr, re.I)))
 
 
 def is_true(expr):
@@ -544,8 +561,8 @@ def analyze(files, paid_writes=None):
                     u = re.search(r"\busing\b", rest, re.I)
                     wc = re.search(r"\bwith\s+check\b", rest, re.I)
                     rt_policies[m.group(1).strip('"')] = {"cmd": cmd, "roles": roles,
-                                                         "using": balanced(rest, u.end())[0] if u else None,
-                                                         "check": balanced(rest, wc.end())[0] if wc else None,
+                                                         "using": unquote(balanced(rest, u.end())[0]) if u else None,
+                                                         "check": unquote(balanced(rest, wc.end())[0]) if wc else None,
                                                          "file": path, "line": line, "stmt": st}
                     continue
                 if schema != "public" or t not in tables:
@@ -557,7 +574,7 @@ def analyze(files, paid_writes=None):
                 using = balanced(rest, re.search(r"\busing\b", rest, re.I).end())[0] if re.search(r"\busing\b", rest, re.I) else None
                 wc = re.search(r"\bwith\s+check\b", rest, re.I)
                 check = balanced(rest, wc.end())[0] if wc else None
-                tables[t]["policies"][m.group(1).strip('"')] = {"cmd": cmd, "roles": roles, "using": using, "check": check,
+                tables[t]["policies"][m.group(1).strip('"')] = {"cmd": cmd, "roles": roles, "using": unquote(using), "check": unquote(check),
                                                                 "file": path, "line": line, "stmt": st}
             elif (m := DROP_POLICY.match(st)):
                 schema, t = norm(m.group(2))
@@ -702,6 +719,22 @@ def analyze(files, paid_writes=None):
                 bid = re.search(r"\bid\s*=\s*'([^']*)'", m.group(2), re.I)
                 buckets.append((bid.group(1) if bid else None, path, line, st))
 
+    def unseen(expr, seen=None):
+        """Calls a function of the app's own that no file here defines (made in the dashboard, or in SQL kept elsewhere),
+        directly or through a helper. We can't tell what it checks, so a policy using it is not reported as open to everyone."""
+        seen = set() if seen is None else seen
+        for sc, n in FN_REF.findall(expr or ""):
+            sc, n = sc.lower(), n.lower()
+            f = fn_defs.get((sc, n)) if sc else functions.get(n)
+            if f is None:
+                if (sc not in PLATFORM_SCHEMAS and n not in tables) if sc else ASKS_CALLER.match(n):
+                    return True
+            elif id(f) not in seen:
+                seen.add(id(f))
+                if unseen(fn_body(f["stmt"]), seen):
+                    return True
+        return False
+
     def refs_scoped(expr):
         return any((fn_defs.get((sc.lower(), n.lower())) if sc else functions.get(n.lower()) or {}).get("scoped")
                    for sc, n in FN_REF.findall(expr or "") if not sc or (sc.lower(), n.lower()) in fn_defs)
@@ -715,7 +748,7 @@ def analyze(files, paid_writes=None):
                 f["scoped"] = changed = True
 
     def user_scoped(expr):
-        return bool(USER_SCOPED.search(expr) or refs_scoped(expr))
+        return bool(USER_SCOPED.search(expr) or refs_scoped(expr) or unseen(expr))
 
     out_tables = []
     for t in tables.values():
@@ -733,6 +766,8 @@ def analyze(files, paid_writes=None):
             find("PL-003", "low", t["name"], t["file"], t["line"], t["stmt"], "Nobody can read or write it through the API; the app may be broken.")
         always_true = set()  # policies reported as PL-005
         for pname, p in t["policies"].items():
+            if p["roles"] <= SERVER_ROLES or RESTRICTIVE.search(p["stmt"]):
+                continue  # server roles skip row level security anyway; a restrictive policy only narrows access, it never grants it
             anon = bool(p["roles"] & {"anon", "public"})
             reads = p["cmd"] in ("select", "all")
             flagged = False
@@ -750,7 +785,7 @@ def analyze(files, paid_writes=None):
                 always_true.add(pname)
                 find("PL-005", "high" if writes and anon else "medium" if writes else "low", t["name"], p["file"], p["line"], p["stmt"],
                      "Anyone it applies to can " + ("change rows." if writes else "read every row."), subject=pname)
-            if p["cmd"] == "update" and p["check"] is None:
+            if p["cmd"] == "update" and p["check"] is None and not is_false(p["using"]):
                 find("PL-004", "medium", t["name"], p["file"], p["line"], p["stmt"],
                      "Without WITH CHECK the USING rule decides what a row may be changed into.", subject=pname)
         open_writes(t, find, user_scoped, always_true)
