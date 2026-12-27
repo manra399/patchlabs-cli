@@ -85,6 +85,12 @@ def scan_notes(stats):
         notes.append(f"Dependency check {deps}.")
     if stats.get("sql_files") is not None:
         notes.append(f"SQL files read for the RLS check: {stats['sql_files']}.")
+    for u in stats.get("rls_unseen", [])[:10]:
+        names = u["tables"]
+        notes.append(f"Not judged: policies on {', '.join(names[:5])}{f' and {len(names) - 5} more' if len(names) > 5 else ''} call "
+                     f"{u['function']}(), which none of these files create. What it allows is unknown.")
+    if len(stats.get("rls_unseen", [])) > 10:
+        notes.append(f"Not judged: {len(stats['rls_unseen']) - 10} more functions. Use --json for the full list.")
     for err in stats.get("errors", []):
         notes.append(f"Check error: {err}")
     if stats.get("truncated") or stats.get("sql_truncated"):

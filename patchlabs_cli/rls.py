@@ -5,6 +5,7 @@ reading of the SQL text, not a test against a database. The hosted check proves 
 """
 import re
 from bisect import bisect_right
+from functools import lru_cache
 
 from .codescan.common import redact
 
@@ -258,6 +259,8 @@ def snippet(stmt):
 SERVICE_TEST = re.compile(r"\bauth\s*\.\s*role\s*\(\s*\)\s*(?:as\s+\w+\s*)?\)*\s*=\s*\(*\s*'service_role'", re.I)
 PLATFORM_SCHEMAS = {"pg_catalog", "auth", "storage", "realtime", "extensions", "net", "vault", "cron"}
 ASKS_CALLER = re.compile(r"(?:is|has|can|my|user|current|check|owns|belongs)_", re.I)  # is_staff(), has_access(), can_edit() ...
+BUILT_IN = re.compile(r"current_(?:setting|schemas?|database|query|catalog)$|has_\w*privilege$", re.I)  # Postgres's own, same prefixes
+INSERT_INTO = re.compile(rf"\binto\s+{NAME}\s*\(", re.I)  # insert into app.log (...) is a table, not a call
 SERVER_ROLES = {"service_role", "postgres", "supabase_admin"}
 PLAIN_QUOTED = re.compile(r'"([a-z_][a-z0-9_]*)"')
 
@@ -289,12 +292,14 @@ def fn_calls(expr):
     return {m.group(1).lower() for m in FN_CALL.finditer(expr or "")}
 
 
+@lru_cache(maxsize=4096)
 def fn_body(st):
-    """The function body: the first dollar-quoted block, or the first 'as' string literal; whole statement if neither."""
+    """The function body without its comments (a comment that mentions auth.uid() checks nothing): the first dollar-quoted
+    block, or the first 'as' string literal; whole statement if neither."""
     if (m := DOLLAR.search(st)) and (e := st.find(m.group(0), m.end())) > 0:
-        return st[m.end():e]
+        return strip_comments(st[m.end():e])
     if (m := re.search(r"\bas\s*'((?:[^']|'')*)'", st, re.I)):
-        return m.group(1)
+        return strip_comments(m.group(1).replace("''", "'"))
     return st
 
 
@@ -591,7 +596,7 @@ def analyze(files, paid_writes=None):
                                  "unknown_acl": bool(prev and prev.get("unknown_acl")), "definer": bool(re.search(r"\bsecurity\s+definer\b", outside, re.I)),
                                  "search_path": bool(re.search(r"\bset\s+search_path\b", outside, re.I)), "anon": False,
                                  "file": path, "line": line, "stmt": st, "schema": schema, "revoked": set(),
-                                 "reads": {norm(b)[1] for b in FROM_REL.findall(st) if norm(b)[0] == "public"},
+                                 "reads": {norm(b)[1] for b in FROM_REL.findall(fn_body(st)) if norm(b)[0] == "public"},
                                  "scoped": bool(USER_SCOPED.search(fn_body(st))),
                                  "param_default": bool(USER_SCOPED.search(st[:m.end()] + (balanced(st, m.end() - 1)[0] or "")))}
                 fn_defs[(schema, fn)] = fdef
@@ -719,21 +724,33 @@ def analyze(files, paid_writes=None):
                 bid = re.search(r"\bid\s*=\s*'([^']*)'", m.group(2), re.I)
                 buckets.append((bid.group(1) if bid else None, path, line, st))
 
-    def unseen(expr, seen=None):
-        """Calls a function of the app's own that no file here defines (made in the dashboard, or in SQL kept elsewhere),
-        directly or through a helper. We can't tell what it checks, so a policy using it is not reported as open to everyone."""
-        seen = set() if seen is None else seen
-        for sc, n in FN_REF.findall(expr or ""):
+    def missing(expr, seen=None):
+        """The app's own functions a rule calls, directly or through a helper, that no file here defines (made in the
+        dashboard, or in SQL kept elsewhere). We can't tell what they check, so a policy using one is not reported as
+        open to everyone; the result names them instead."""
+        seen, out = set() if seen is None else seen, set()
+        for sc, n in FN_REF.findall(INSERT_INTO.sub(" ", expr or "")):
             sc, n = sc.lower(), n.lower()
             f = fn_defs.get((sc, n)) if sc else functions.get(n)
             if f is None:
-                if (sc not in PLATFORM_SCHEMAS and n not in tables) if sc else ASKS_CALLER.match(n):
-                    return True
+                if (sc not in PLATFORM_SCHEMAS and n not in tables) if sc else (ASKS_CALLER.match(n) and not BUILT_IN.match(n)):
+                    out.add(n if sc in ("", "public") else f"{sc}.{n}")
             elif id(f) not in seen:
                 seen.add(id(f))
-                if unseen(fn_body(f["stmt"]), seen):
-                    return True
-        return False
+                out |= missing(fn_body(f["stmt"]), seen)
+        return out
+
+    def unseen_in(t):
+        """{"functions": what we couldn't find, "read": the API roles whose reading depends on one}, or None."""
+        names, read = set(), set()
+        for p in t["policies"].values():
+            if p["roles"] <= SERVER_ROLES:
+                continue
+            using = missing(p["using"])
+            names |= using | missing(p["check"])
+            if using and p["cmd"] in ("select", "all"):
+                read |= {"anon", "authenticated"} if "public" in p["roles"] else p["roles"] & {"anon", "authenticated"}
+        return {"functions": sorted(names), "read": sorted(read)} if names and t["rls"] else None
 
     def refs_scoped(expr):
         return any((fn_defs.get((sc.lower(), n.lower())) if sc else functions.get(n.lower()) or {}).get("scoped")
@@ -748,14 +765,14 @@ def analyze(files, paid_writes=None):
                 f["scoped"] = changed = True
 
     def user_scoped(expr):
-        return bool(USER_SCOPED.search(expr) or refs_scoped(expr) or unseen(expr))
+        return bool(USER_SCOPED.search(expr) or refs_scoped(expr) or missing(expr))
 
     out_tables = []
     for t in tables.values():
         personal = [c for c in t["columns"] if PERSONAL.search(c)]
         out_tables.append({"name": t["name"], "rls_enabled": t["rls"], "policies": len(t["policies"]), "personal_columns": personal,
                            "policy_names": sorted(t["policies"]),
-                           "file": t["file"], "line": t["line"]})
+                           "unseen": unseen_in(t), "file": t["file"], "line": t["line"]})
         if not t["rls"]:
             find("PL-008", "critical" if personal or t["vector"] else "high", t["name"], t["file"], t["line"], t["stmt"],
                  "Anyone with the public key can read and change every row through the Supabase API." +
