@@ -49,6 +49,17 @@ class TestPL046(unittest.TestCase):
         self.assertIn("gpt-6.1-terra", f["fix"])
         self.assertFalse(f["proven"])
 
+    def test_speech_models_need_the_realtime_api(self):
+        # OpenAI's named replacement for these cannot run on /v1/audio/speech, so the fix must not be a name swap
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "speak.ts"), "w") as fh:
+                fh.write("import OpenAI from 'openai';\nopenai.audio.speech.create({ model: 'tts-1', input: t });\n"
+                         "openai.chat.completions.create({ model: 'gpt-4o', messages });\n")
+            fixes = {f["object"]: f["fix"] for f in check_model_shutdowns(Repo(d, time.monotonic() + 60), datetime.date(2026, 12, 27))}
+        self.assertIn("Realtime API", fixes["tts-1"])
+        self.assertNotIn("Realtime API", fixes["gpt-4o"])
+
 
 if __name__ == "__main__":
     unittest.main()

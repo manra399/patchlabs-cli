@@ -32,6 +32,9 @@ COMPARED = re.compile(r"(?:[=!]==?|\b(?:includes|startsWith|endsWith|indexOf|sta
 MODEL_WORD = re.compile(r"model|engine|deployment|llm", re.I)
 OPENAI_FILE = re.compile(r"openai|api\.openai\.com|@ai-sdk/openai|openrouter", re.I)
 
+# OpenAI's page: the listed text-to-speech replacement can't run on /v1/audio/speech, so a name swap breaks the call.
+SPEECH = re.compile(r"^(?:tts-1|gpt-4o-mini-tts)")
+
 
 def _when(shutdown, today):
     d = datetime.date.fromisoformat(shutdown)
@@ -51,6 +54,10 @@ def _hit(rel, n, line, mid, today):
     fix = (f"Change the model to {repl}{note}, or read the model name from one environment variable so the next "
            f"shutdown is a one-line change. Test the feature after switching: newer models can answer in a "
            f"different format or need different parameters. Dates from {SOURCE}, read {FETCHED}.")
+    if SPEECH.match(mid):
+        fix = (f"Changing the name is not enough: OpenAI's replacement, {repl}, can't run on /v1/audio/speech. Move "
+               f"the speech call to the Realtime API, then check the voice, the audio format and that the speech "
+               f"matches your text. Dates from {SOURCE}, read {FETCHED}.")
     return finding("PL-046", sev, f"App uses OpenAI model {mid}, which {when}", rel, n, line.strip()[:200], fix,
                    obj=mid)
 
