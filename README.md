@@ -238,4 +238,4 @@ PatchLabs rebuilt 318 public Lovable and Supabase apps in November 2026. On the 
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](https://github.com/manra399/patchlabs-cli/blob/main/LICENSE) and [NOTICE](https://github.com/manra399/patchlabs-cli/blob/main/NOTICE).
