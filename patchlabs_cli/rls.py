@@ -487,6 +487,224 @@ def apply_view_grant(v, granting, writes, select, roles):
         v[w] = op(v[w], roles)
 
 
+# ---- RLS and policies written inside DO blocks ---------------------------------------------------------------------
+# "foreach t in array array['a', 'b'] loop execute format('alter table %I enable row level security', t)" switches RLS on
+# just as well as writing it out. do_statements() returns the plain statements such a block runs. A name it cannot work
+# out (a query with a condition we do not know) is left out, never guessed.
+RLS_IN_DO = re.compile(r"\brow\s+level\s+security\b|\bcreate\s+policy\b|\bdrop\s+policy\b", re.I)
+RLS_STATEMENT = re.compile(rf"^(?:alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?{NAME}\s+(?:enable|disable)\s+row\s+level\s+security\b|(?:create|drop)\s+policy\b)", re.I)
+DO_TOKEN = re.compile(r"\bend\s+loop\b|\bforeach\s+(\w+)\s+in\s+array\b|\bfor\s+([\w\s,]{1,200}?)\s+in\b|\bwhile\b|\bexecute\b|"
+                      r"(?:^|\bthen\b|\bbegin\b|\bloop\b|\belse\b)\s*(?=(?:create|drop)\s+policy\b|alter\s+table\b)", re.I)
+ASSIGN = re.compile(r"(?:^|\bdeclare\b|\bbegin\b|\bloop\b|\bthen\b)\s*(\w+)\s*(?:(?:constant\s+)?(?:text|varchar|name|regclass)\s*(?:\[\s*\])?)?\s*(?::=|=|\bdefault\b)\s*(.+)$", F)
+STRINGS = re.compile(r"'((?:[^']|'')*)'")
+FMT = re.compile(r"%(?:(\d+)\$)?-?\d*([sIL%])")
+CONDITION = re.compile(r"^(?:\w+\s*\.\s*)?(\w+)(?:\s*::\s*\w+)?\s*(not\s+in|in|=|<>|!=|not\s+like|like)\s*(.+)$", F)
+MAX_DO = 3000  # statements taken from one block
+
+
+def strings(text):
+    return [s.replace("''", "'") for s in STRINGS.findall(text)]
+
+
+def name_list(text, said):
+    """The strings of array[...], '{a,b}' or a variable that holds one of them; None when it is anything else."""
+    text = re.sub(r"\s*::\s*\w+(\s*\[\s*\])?\s*$", "", text.strip())
+    text = said.get(text.lower(), text)
+    text = re.sub(r"\s*::\s*\w+(\s*\[\s*\])?\s*$", "", text.strip())
+    if (m := re.fullmatch(r"array\s*\[(.*)\]", text, F)) and not re.search(r"[^\s,]", STRINGS.sub("", re.sub(r"::\s*\w+", "", m.group(1)))):
+        return strings(m.group(1))
+    if (m := re.fullmatch(r"'\{([^{}']*)\}'", text)):
+        return [x.strip().strip('"') for x in m.group(1).split(",") if x.strip()]
+    return None
+
+
+def catalog_rows(query, tables, said):
+    """[{column: value}] of a loop's query over the table list, the policy list or an unnest(); None when any part of it is unknown."""
+    q = " ".join(query.split()).rstrip(") ").lstrip("( ") if query.strip().startswith("(") else " ".join(query.split())
+    if (m := re.search(r"\bunnest\s*\(\s*(.+?\]|\w+)\s*(?:::\s*\w+\s*\[\s*\])?\s*\)", q, re.I)) and not re.search(r"\bwhere\b|\bjoin\b", q, re.I):
+        got = name_list(m.group(1), said)
+        return None if got is None else [{"": x} for x in got]
+    if (m := re.search(r"\(\s*values\s+((?:\(\s*'[^']*'\s*\)\s*,?\s*)+)\)", q, re.I)) and not re.search(r"\bwhere\b|\bjoin\b", q, re.I):
+        return [{"": x} for x in strings(m.group(1))]
+    m = re.match(r"select\s+(.+?)\s+from\s+(?:pg_catalog\s*\.\s*)?(pg_policies|pg_tables|information_schema\s*\.\s*tables)\b(?:\s+(?:as\s+)?(?!where\b|order\b)\w+)?\s*(?:where\s+(.+?))?(?:\s+order\s+by\s+[\w\s,.]+)?$", q, re.I)
+    if not m:
+        return None
+    rows = [{"tab": t} for t in tables]
+    if m.group(2).lower() == "pg_policies":
+        rows = [{"tab": t, "pol": p} for t in tables for p in tables[t]["policies"]]
+    for cond in re.split(r"\s+and\s+", m.group(3), flags=re.I) if m.group(3) else []:
+        c = CONDITION.match(cond.strip().strip("()") if cond.count("(") != cond.count(")") or cond.startswith("(") else cond.strip())
+        if not c:
+            return None
+        col, op, value = c.group(1).lower(), " ".join(c.group(2).lower().split()), c.group(3).strip()
+        if (a := re.fullmatch(r"any\s*\(\s*(.+?)\s*\)?", value, F)) and op == "=":
+            wanted, op = name_list(a.group(1), said), "in"
+        elif op in ("in", "not in"):
+            wanted = strings(value) if re.fullmatch(r"\(?[\s,]*('[^']*'[\s,]*)+\)?", value) else None
+        else:
+            wanted = strings(value) if re.fullmatch(r"'[^']*'(?:\s*::\s*\w+)?", value) else None
+        if wanted is None:
+            return None
+        if col in ("schemaname", "table_schema"):
+            if op not in ("=", "in") or "public" not in wanted:
+                return None if op not in ("=", "in") else []
+            continue
+        if col == "table_type" and wanted == ["BASE TABLE"]:
+            continue
+        key = {"tablename": "tab", "table_name": "tab", "policyname": "pol"}.get(col)
+        if not key or key not in (rows[0] if rows else {key}):
+            return None
+        if "like" in op:
+            like = re.compile("".join(".*" if ch == "%" else "." if ch == "_" else re.escape(ch) for ch in wanted[0].replace("\\_", "_")), re.S)
+            rows = [r for r in rows if bool(like.fullmatch(r[key])) == (op == "like")]
+        else:
+            rows = [r for r in rows if (r[key] in wanted) == (op in ("=", "in"))]
+    return rows
+
+
+def split_concat(text):
+    """The parts of a || b || c, ignoring || inside strings and brackets."""
+    out, depth, i, start = [], 0, 0, 0
+    while i < len(text):
+        ch = text[i]
+        if ch in "'\"":
+            i = quoted_end(text, i)
+            continue
+        if ch == "$" and (d := DOLLAR.match(text, i)):
+            i = dollar_end(text, d)
+            continue
+        depth += (ch in "([") - (ch in ")]")
+        if ch == "|" and text[i:i + 2] == "||" and not depth:
+            out.append(text[start:i])
+            i = start = i + 2
+            continue
+        i += 1
+    return out + [text[start:]]
+
+
+def text_value(expr, env, said, depth=0):
+    """The string an expression gives, or None when any part of it is unknown."""
+    expr = re.sub(r"\s*::\s*(?:text|name|varchar|regclass)\s*$", "", expr.strip(), flags=re.I)
+    if depth > 6 or not expr:
+        return None
+    if len(parts := split_concat(expr)) > 1:
+        got = [text_value(p, env, said, depth + 1) for p in parts]
+        return None if None in got else "".join(got)
+    if expr[0] == "'":
+        return expr[1:-1].replace("''", "'") if quoted_end(expr, 0) == len(expr) else None
+    if (d := DOLLAR.match(expr)):
+        return expr[d.end():-len(d.group(0))] if dollar_end(expr, d) == len(expr) else None
+    if (m := re.match(r"(format|quote_ident|quote_literal|lower)\s*\(", expr, re.I)):
+        inside, end = balanced(expr, m.end() - 1)
+        if expr[end:].strip():
+            return None
+        args = split_top(inside)
+        got = [text_value(a, env, said, depth + 1) for a in args]
+        if m.group(1).lower() != "format":
+            if len(got) != 1 or got[0] is None:
+                return None
+            return {"quote_ident": as_ident, "quote_literal": as_literal, "lower": str.lower}[m.group(1).lower()](got[0])
+        return None if got[0] is None else fill_format(got[0], got[1:])
+    if (m := re.fullmatch(r"(\w+)(?:\s*\.\s*(\w+))?", expr)):
+        var, col = m.group(1).lower(), (m.group(2) or "").lower()
+        if var in env:
+            row = env[var]
+            return row[""] if "" in row else row.get("pol") if "pol" in row and "pol" in col else row.get("tab")
+        if not col and var in said:
+            return text_value(said[var], env, said, depth + 1)
+    return None
+
+
+def as_ident(s):
+    return s if re.fullmatch(r"[a-z_][a-z0-9_$]*", s) else '"' + s.replace('"', '""') + '"'
+
+
+def as_literal(s):
+    return "'" + s.replace("'", "''") + "'"
+
+
+def fill_format(text, args):
+    out, last, turn = [], 0, 0
+    for m in FMT.finditer(text):
+        out.append(text[last:m.start()])
+        last = m.end()
+        if m.group(2) == "%":
+            out.append("%")
+            continue
+        n = int(m.group(1)) - 1 if m.group(1) else turn
+        turn = n + 1
+        if not 0 <= n < len(args) or args[n] is None:
+            return None
+        out.append({"s": str, "I": as_ident, "L": as_literal}[m.group(2)](args[n]))
+    return "".join(out) + text[last:]
+
+
+def do_statements(line, st, tables):
+    """[(line, statement)]: the RLS and policy statements a DO block runs, with loops and format() worked out."""
+    opening = DOLLAR.search(st)
+    if not opening or not RLS_IN_DO.search(st):
+        return []
+    body = st[opening.end():st.find(opening.group(0), opening.end())]
+    line += st.count("\n", 0, opening.end()) - 1
+    out, loops, said = [], [], {}  # loops: [(variable, its rows or None)], innermost last
+
+    def emit(at, text):
+        text = text.strip().rstrip(";").strip()
+        if len(out) < MAX_DO and RLS_STATEMENT.match(text):
+            m = CREATE_POLICY.match(text)
+            if m and (t := tables.get(norm(m.group(2))[1])) and m.group(1).strip('"') in t["policies"]:
+                return  # it exists already, so the block skips it or stops there
+            out.append((at, text))
+
+    for at, piece in statements(body):
+        at += line
+        if (m := ASSIGN.search(piece)) and not RLS_IN_DO.search(piece[:m.start(1)]):
+            said[m.group(1).lower()] = m.group(2).strip()
+        pos = 0
+        while (m := DO_TOKEN.search(piece, pos)):
+            word = m.group(0).split()[0].lower() if m.group(0).strip() else ""
+            pos = max(m.end(), pos + 1)
+            if word == "end":
+                loops = loops[:-1]
+            elif word in ("foreach", "for", "while"):
+                end = re.compile(r"\bloop\b", re.I).search(piece, pos)
+                if not end:
+                    break
+                source, pos = piece[m.end():end.start()].strip(), end.start()
+                rows = None
+                if word == "foreach":
+                    got = name_list(source, said)
+                    rows = None if got is None else [{"": x} for x in got]
+                elif word == "for" and not re.search(r"\.\.", source):
+                    rows = catalog_rows(source, tables, said)
+                loops.append(((m.group(1) or m.group(2) or "").strip().lower(), rows))
+            elif word == "execute":
+                command, envs = piece[m.end():].strip(), [{}]
+                if (f := re.match(r"format\s*\(", command, re.I)):
+                    command = command[:balanced(command, f.end() - 1)[1]]
+                for var, rows in loops:
+                    if rows is None or not var:
+                        continue  # a command that needs this variable has no value and is left out
+                    envs = [{**e, var: r} for e in envs for r in rows][:MAX_DO]
+                for env in envs:
+                    if (text := text_value(command, env, said)) is not None:
+                        emit(at, text)
+                break
+            else:
+                if all(rows is None or rows for _, rows in loops):
+                    emit(at, piece[m.end():])
+                break
+    return list(dict.fromkeys(out))
+
+
+def with_do_blocks(sql, tables):
+    """statements(), with the ones a DO block runs after the block itself. Lazy: a loop over pg_tables sees the tables so far."""
+    for line, st in statements(sql):
+        yield line, st
+        if len(st) <= MAX_STATEMENT and re.match(r"do\b", st, re.I):
+            yield from do_statements(line, st, tables)
+
+
 def analyze(files, paid_writes=None):
     """files: [(path, sql)] in migration order. paid_writes: {table: {"cols", "file", "line"}} from
     paidstate.webhook_writes(), for PL-047. Returns (tables, findings)."""
@@ -506,7 +724,7 @@ def analyze(files, paid_writes=None):
                          **({"subject": subject} if subject else {})})
 
     for path, sql in files:
-        for line, st in statements(sql):
+        for line, st in with_do_blocks(sql, tables):
             if len(st) > MAX_STATEMENT:  # no real migration statement is this big; skipping keeps the scan cheap
                 continue
             select_grants(st, tables)
