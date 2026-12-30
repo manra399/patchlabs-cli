@@ -81,6 +81,51 @@ class DoBlocks(unittest.TestCase):
             self.assertEqual({s[0] for s in state.values()}, {False}, query)
             self.assertIn("PL-008", found)
 
+    LOOP = "do $$ declare r record; begin for r in {} loop {} end loop; end $$;"
+    ON = "execute format('alter table public.%I enable row level security', r.relname);"
+    CLASS = "select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r'"
+
+    def test_loops_over_pg_class(self):
+        by_id = "execute pg_catalog.format('alter table %s enable row level security', r.tab);"
+        by_schema = "execute format('ALTER TABLE %I.%I ENABLE ROW LEVEL SECURITY', r.schemaname, r.tablename);"
+        for query, run in ((self.CLASS, self.ON), (self.CLASS + " and not c.relrowsecurity order by c.relname", self.ON),
+                           ("select c.oid::regclass as tab from pg_catalog.pg_class c where c.relnamespace = 'public'::regnamespace and c.relkind in ('r', 'p')", by_id),
+                           ("select schemaname, tablename from pg_tables where schemaname = 'public' and rowsecurity = false", by_schema),
+                           (r"select tablename as relname from pg_tables where schemaname = 'public' and tablename not like 'wf\_%' escape '\'", self.ON)):
+            state, found = read(TWO + self.LOOP.format(query, run))
+            self.assertEqual({s[0] for s in state.values()}, {True}, query)
+            self.assertNotIn("PL-008", found)
+        state, _ = read(TWO + self.LOOP.format(self.CLASS + " and c.relname like 'sal%'", self.ON))
+        self.assertEqual((state["sale"][0], state["plot"][0]), (True, False))
+        state, _ = read(TWO + self.LOOP.format(self.CLASS.replace("'public'", "'private'"), self.ON))
+        self.assertEqual({s[0] for s in state.values()}, {False})
+
+    def details(self, sql):
+        return {f["table"]: f["detail"] for f in rls.analyze([("1.sql", sql)])[1] if f["id"] == "PL-008"}
+
+    def test_a_loop_it_cannot_work_out_is_named(self):
+        for query in (self.CLASS + " and not c.relispartition", self.CLASS + " and has_owner(c.relname)", "select name as relname from public.settings"):
+            got = self.details(TWO + self.LOOP.format(query, self.ON) + "\ncreate table public.later (id uuid);")
+            self.assertEqual(set(got), {"sale", "plot", "later"}, query)
+            self.assertIn("a loop in 1.sql (line 3)", got["sale"])
+            self.assertIn("'public.sale'::regclass", got["sale"])
+            self.assertNotIn("a loop in", got["later"])  # made after the loop ran
+        self.assertNotIn("a loop in", self.details(TWO)["sale"])
+        off = self.LOOP.format("select name as relname from public.settings", self.ON) + "\nalter table public.sale disable row level security;"
+        self.assertNotIn("a loop in", self.details(TWO + off)["sale"])
+
+    def test_a_loop_that_skips_tables_is_not_called_safe(self):
+        for body in ("if r.relname <> 'sale' then " + self.ON + " end if;", "if r.relname = 'sale' then continue; end if; " + self.ON,
+                     "continue when r.relname = 'sale'; " + self.ON, "if r.relname = 'sale' then null; else " + self.ON + " end if;"):
+            self.assertIn("a loop in", self.details(TWO + self.LOOP.format(self.CLASS, body)).get("sale", ""), body)
+        for body in ("if to_regclass('public.' || r.relname) is null then continue; end if; " + self.ON,
+                     "if r.relname = 'sale' then null; end if; " + self.ON):
+            self.assertEqual(self.details(TWO + self.LOOP.format(self.CLASS, body)), {}, body)
+
+    def test_a_partitioned_table_is_another_kind(self):
+        got = self.details("create table public.log (id int, at date) partition by range (at);\n" + self.LOOP.format(self.CLASS, self.ON))
+        self.assertEqual(set(got), {"log"})
+
     def test_a_comment_or_a_message_switches_nothing_on(self):
         for body in ("-- execute 'alter table public.sale enable row level security';\nnull;", "raise notice 'alter table public.sale enable row level security';"):
             self.assertFalse(read(TWO + f"do $$ begin {body} end $$;")[0]["sale"][0])

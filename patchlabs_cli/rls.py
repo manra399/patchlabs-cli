@@ -500,6 +500,13 @@ STRINGS = re.compile(r"'((?:[^']|'')*)'")
 FMT = re.compile(r"%(?:(\d+)\$)?-?\d*([sIL%])")
 CONDITION = re.compile(r"^(?:\w+\s*\.\s*)?(\w+)(?:\s*::\s*\w+)?\s*(not\s+in|in|=|<>|!=|not\s+like|like)\s*(.+)$", F)
 MAX_DO = 3000  # statements taken from one block
+SCHEMA_COLS = {"schemaname", "table_schema", "nspname", "relnamespace"}
+SCHEMA_NAMES = SCHEMA_COLS | {"schema_name", "schema", "nsp"}  # what a loop's query calls that column
+RLS_IS_ON = re.compile(r"(not\s+)?(?:\w+\s*\.\s*)?(?:relrowsecurity|rowsecurity)(?:\s*(?:=|\bis\b)\s*(true|false))?", re.I)
+IF_THEN = re.compile(r"(?<!\bend\s)\b(?:if|elsif|elseif)\b((?:(?!\bthen\b).)*)\bthen\b|\bend\s+if\b|\belse\b|\bcontinue\b|\bexit\b", F)
+# conditions that only skip a table when it is missing or already has RLS (or its policy)
+HARMLESS_IF = re.compile(r"\bto_regclass\b|\b(?:rel)?rowsecurity\b|\bpg_polic(?:y|ies)\b|\bpg_class\b|\bpg_tables\b|\binformation_schema\s*\.\s*tables\b", re.I)
+ENABLES_RLS = re.compile(r"\benable\s+row\s+level\s+security\b", re.I)
 
 
 def strings(text):
@@ -526,13 +533,22 @@ def catalog_rows(query, tables, said):
         return None if got is None else [{"": x} for x in got]
     if (m := re.search(r"\(\s*values\s+((?:\(\s*'[^']*'\s*\)\s*,?\s*)+)\)", q, re.I)) and not re.search(r"\bwhere\b|\bjoin\b", q, re.I):
         return [{"": x} for x in strings(m.group(1))]
-    m = re.match(r"select\s+(.+?)\s+from\s+(?:pg_catalog\s*\.\s*)?(pg_policies|pg_tables|information_schema\s*\.\s*tables)\b(?:\s+(?:as\s+)?(?!where\b|order\b)\w+)?\s*(?:where\s+(.+?))?(?:\s+order\s+by\s+[\w\s,.]+)?$", q, re.I)
+    m = re.match(r"select\s+(.+?)\s+from\s+(?:pg_catalog\s*\.\s*)?(pg_policies|pg_tables|pg_class|information_schema\s*\.\s*tables)\b(?:\s+(?:as\s+)?(?!where\b|order\b|join\b|inner\b)\w+)?"
+                 r"(?:\s+(?:inner\s+)?join\s+(?:pg_catalog\s*\.\s*)?pg_namespace\s+(?:as\s+)?\w+\s+on\s+\(?\s*\w+\s*\.\s*(?:oid|relnamespace)\s*=\s*\w+\s*\.\s*(?:oid|relnamespace)\s*\)?)?\s*(?:where\s+(.+?))?(?:\s+order\s+by\s+[\w\s,.]+)?$", q, re.I)
     if not m:
         return None
     rows = [{"tab": t} for t in tables]
     if m.group(2).lower() == "pg_policies":
         rows = [{"tab": t, "pol": p} for t in tables for p in tables[t]["policies"]]
+    in_class = m.group(2).lower() == "pg_class"
+    if in_class and not re.search(r"\b(?:nspname|relnamespace)\b", m.group(3) or "", re.I):
+        return None
     for cond in re.split(r"\s+and\s+", m.group(3), flags=re.I) if m.group(3) else []:
+        cond = re.sub(r"\s+escape\s+'\\'$", "", cond.strip(), flags=re.I)
+        if (r := RLS_IS_ON.fullmatch(cond)):
+            on = (r.group(2) or "true").lower() == "true"
+            rows = [x for x in rows if tables[x["tab"]]["rls"] == (on != bool(r.group(1)))]
+            continue
         c = CONDITION.match(cond.strip().strip("()") if cond.count("(") != cond.count(")") or cond.startswith("(") else cond.strip())
         if not c:
             return None
@@ -545,13 +561,17 @@ def catalog_rows(query, tables, said):
             wanted = strings(value) if re.fullmatch(r"'[^']*'(?:\s*::\s*\w+)?", value) else None
         if wanted is None:
             return None
-        if col in ("schemaname", "table_schema"):
+        if col == "relkind" and op in ("=", "in") and "r" in wanted:
+            if "p" not in wanted:  # a partitioned table is another kind
+                rows = [x for x in rows if not re.search(r"\)\s*partition\s+by\b", tables[x["tab"]]["stmt"], re.I)]
+            continue
+        if col in SCHEMA_COLS:
             if op not in ("=", "in") or "public" not in wanted:
                 return None if op not in ("=", "in") else []
             continue
         if col == "table_type" and wanted == ["BASE TABLE"]:
             continue
-        key = {"tablename": "tab", "table_name": "tab", "policyname": "pol"}.get(col)
+        key = {"tablename": "tab", "table_name": "tab", "relname": "tab", "policyname": "pol"}.get(col)
         if not key or key not in (rows[0] if rows else {key}):
             return None
         if "like" in op:
@@ -594,7 +614,7 @@ def text_value(expr, env, said, depth=0):
         return expr[1:-1].replace("''", "'") if quoted_end(expr, 0) == len(expr) else None
     if (d := DOLLAR.match(expr)):
         return expr[d.end():-len(d.group(0))] if dollar_end(expr, d) == len(expr) else None
-    if (m := re.match(r"(format|quote_ident|quote_literal|lower)\s*\(", expr, re.I)):
+    if (m := re.match(r"(?:pg_catalog\s*\.\s*)?(format|quote_ident|quote_literal|lower)\s*\(", expr, re.I)):
         inside, end = balanced(expr, m.end() - 1)
         if expr[end:].strip():
             return None
@@ -609,6 +629,8 @@ def text_value(expr, env, said, depth=0):
         var, col = m.group(1).lower(), (m.group(2) or "").lower()
         if var in env:
             row = env[var]
+            if "tab" in row and col in SCHEMA_NAMES:
+                return "public"
             return row[""] if "" in row else row.get("pol") if "pol" in row and "pol" in col else row.get("tab")
         if not col and var in said:
             return text_value(said[var], env, said, depth + 1)
@@ -639,14 +661,16 @@ def fill_format(text, args):
     return "".join(out) + text[last:]
 
 
-def do_statements(line, st, tables):
-    """[(line, statement)]: the RLS and policy statements a DO block runs, with loops and format() worked out."""
+def do_statements(line, st, tables, lost=None):
+    """[(line, statement)]: the RLS and policy statements a DO block runs, with loops and format() worked out.
+    lost collects the lines of commands that switch RLS on for tables we could not work out."""
     opening = DOLLAR.search(st)
     if not opening or not RLS_IN_DO.search(st):
         return []
     body = st[opening.end():st.find(opening.group(0), opening.end())]
     line += st.count("\n", 0, opening.end()) - 1
     out, loops, said = [], [], {}  # loops: [(variable, its rows or None)], innermost last
+    ifs, skips = [], []  # open IFs: does the test pick tables? skips: loop depths where such a test jumps to the next table
 
     def emit(at, text):
         text = text.strip().rstrip(";").strip()
@@ -656,16 +680,33 @@ def do_statements(line, st, tables):
                 return  # it exists already, so the block skips it or stops there
             out.append((at, text))
 
+    def tests(text):
+        nonlocal ifs
+        for c in IF_THEN.finditer(text) if len(text) <= MAX_STATEMENT else ():
+            word = c.group(0).split()[0].lower()
+            if word == "end":
+                ifs = ifs[:-1]
+            elif word in ("continue", "exit"):
+                when = re.search(r"\bwhen\b(.*)", text[c.end():], F)
+                if any(ifs) or when and not HARMLESS_IF.search(when.group(1)):
+                    skips.append(len(loops))
+            elif word != "else":
+                picks = not HARMLESS_IF.search(c.group(1)) and any(v and re.search(rf"\b{re.escape(v)}\b", c.group(1), re.I) for v, _ in loops)
+                ifs = (ifs if word == "if" else ifs[:-1]) + [picks]
+
     for at, piece in statements(body):
         at += line
         if (m := ASSIGN.search(piece)) and not RLS_IN_DO.search(piece[:m.start(1)]):
             said[m.group(1).lower()] = m.group(2).strip()
-        pos = 0
+        pos = read = 0  # read: up to where IFs have been read
         while (m := DO_TOKEN.search(piece, pos)):
+            tests(piece[read:m.start()] + m.group(0) if m.group(0).strip().lower().startswith("then") else piece[read:m.start()])
+            read = m.end()
             word = m.group(0).split()[0].lower() if m.group(0).strip() else ""
             pos = max(m.end(), pos + 1)
             if word == "end":
                 loops = loops[:-1]
+                skips = [d for d in skips if d <= len(loops)]
             elif word in ("foreach", "for", "while"):
                 end = re.compile(r"\bloop\b", re.I).search(piece, pos)
                 if not end:
@@ -678,31 +719,39 @@ def do_statements(line, st, tables):
                 elif word == "for" and not re.search(r"\.\.", source):
                     rows = catalog_rows(source, tables, said)
                 loops.append(((m.group(1) or m.group(2) or "").strip().lower(), rows))
+                read = end.end()
             elif word == "execute":
                 command, envs = piece[m.end():].strip(), [{}]
-                if (f := re.match(r"format\s*\(", command, re.I)):
+                if (f := re.match(r"(?:pg_catalog\s*\.\s*)?format\s*\(", command, re.I)):
                     command = command[:balanced(command, f.end() - 1)[1]]
                 for var, rows in loops:
                     if rows is None or not var:
                         continue  # a command that needs this variable has no value and is left out
                     envs = [{**e, var: r} for e in envs for r in rows][:MAX_DO]
                 for env in envs:
-                    if (text := text_value(command, env, said)) is not None:
+                    text = text_value(command, env, said)
+                    if text is not None and not ((any(ifs) or skips) and env and ENABLES_RLS.search(text)):
                         emit(at, text)
+                    elif lost is not None and (ENABLES_RLS.search(command) or any(
+                            w in said and ENABLES_RLS.search(said[w]) for w in re.findall(r"\w+", STRINGS.sub(" ", command).lower())[:50])):
+                        lost.append(at)
+                        break
                 break
             else:
                 if all(rows is None or rows for _, rows in loops):
                     emit(at, piece[m.end():])
                 break
+        else:
+            tests(piece[read:])
     return list(dict.fromkeys(out))
 
 
-def with_do_blocks(sql, tables):
+def with_do_blocks(sql, tables, lost=None):
     """statements(), with the ones a DO block runs after the block itself. Lazy: a loop over pg_tables sees the tables so far."""
     for line, st in statements(sql):
         yield line, st
         if len(st) <= MAX_STATEMENT and re.match(r"do\b", st, re.I):
-            yield from do_statements(line, st, tables)
+            yield from do_statements(line, st, tables, lost)
 
 
 def analyze(files, paid_writes=None):
@@ -723,8 +772,17 @@ def analyze(files, paid_writes=None):
                          "snippet": snippet(stmt), **({"detail": detail} if detail else {}),
                          **({"subject": subject} if subject else {})})
 
+    def mark(lost, path):
+        """A loop switched RLS on for tables we could not work out: any table that exists by now may be one of them."""
+        if lost:
+            for t in tables.values():
+                t["maybe_rls"] = (path, lost[-1])
+            lost.clear()
+
+    lost = []
     for path, sql in files:
-        for line, st in with_do_blocks(sql, tables):
+        for line, st in with_do_blocks(sql, tables, lost):
+            mark(lost, path)
             if len(st) > MAX_STATEMENT:  # no real migration statement is this big; skipping keeps the scan cheap
                 continue
             select_grants(st, tables)
@@ -758,6 +816,7 @@ def analyze(files, paid_writes=None):
                     tables[t]["rls"] = True
                 if re.search(r"\bdisable\s+row\s+level\s+security\b", action, re.I):
                     tables[t]["rls"] = False
+                    tables[t].pop("maybe_rls", None)
                 for col, typ in re.findall(rf"\badd\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?({IDENT})(?:\s+((?:\w+\s*\.\s*)?\w+))?", action, re.I):
                     if col.lower() not in ("constraint", "primary", "unique", "foreign", "check", "exclude"):
                         c = col.strip('"').lower()
@@ -941,6 +1000,7 @@ def analyze(files, paid_writes=None):
             elif (m := BUCKET_UPDATE.match(st)):
                 bid = re.search(r"\bid\s*=\s*'([^']*)'", m.group(2), re.I)
                 buckets.append((bid.group(1) if bid else None, path, line, st))
+        mark(lost, path)  # the block was the file's last statement
 
     def missing(expr, seen=None):
         """The app's own functions a rule calls, directly or through a helper, that no file here defines (made in the
@@ -995,7 +1055,10 @@ def analyze(files, paid_writes=None):
             find("PL-008", "critical" if personal or t["vector"] else "high", t["name"], t["file"], t["line"], t["stmt"],
                  "Anyone with the public key can read and change every row through the Supabase API." +
                  (" It stores embeddings for AI search: every user's text is readable, and anyone can add a chunk that your"
-                  " AI then reads as context." if t["vector"] else ""))
+                  " AI then reads as context." if t["vector"] else "") +
+                 (" Check this one: a loop in {} (line {}) switches row level security on, but we could not tell for which tables. If it covers"
+                  " this table, ignore this finding. In the Supabase SQL editor, run: select relrowsecurity from pg_class where oid ="
+                  " 'public.{}'::regclass; true means it is on.".format(*t["maybe_rls"], as_ident(t["name"])) if t.get("maybe_rls") else ""))
             continue
         if not t["policies"]:
             find("PL-003", "low", t["name"], t["file"], t["line"], t["stmt"], "Nobody can read or write it through the API; the app may be broken.")
