@@ -525,12 +525,16 @@ def name_list(text, said):
     return None
 
 
-def catalog_rows(query, tables, said):
-    """[{column: value}] of a loop's query over the table list, the policy list or an unnest(); None when any part of it is unknown."""
+def catalog_rows(query, tables, said, outer=(), same=None):
+    """[{column: value}] of a loop's query over the table list, the policy list or an unnest(); None when any part of it is unknown.
+    outer: the variables of the loops around it. A condition such as "tablename = t" on one of them goes into `same`, as
+    [(column, expression)], for loop_envs() to apply for each value of that variable."""
     q = " ".join(query.split()).rstrip(") ").lstrip("( ") if query.strip().startswith("(") else " ".join(query.split())
     if (m := re.search(r"\bunnest\s*\(\s*(.+?\]|\w+)\s*(?:::\s*\w+\s*\[\s*\])?\s*\)", q, re.I)) and not re.search(r"\bwhere\b|\bjoin\b", q, re.I):
         got = name_list(m.group(1), said)
         return None if got is None else [{"": x} for x in got]
+    if re.fullmatch(r"values\s+\(\s*'[^']*'\s*\)(?:\s*,\s*\(\s*'[^']*'\s*\))*", q, re.I):
+        return [{"": x} for x in strings(q)]
     if (m := re.search(r"\(\s*values\s+((?:\(\s*'[^']*'\s*\)\s*,?\s*)+)\)", q, re.I)) and not re.search(r"\bwhere\b|\bjoin\b", q, re.I):
         return [{"": x} for x in strings(m.group(1))]
     m = re.match(r"select\s+(.+?)\s+from\s+(?:pg_catalog\s*\.\s*)?(pg_policies|pg_tables|pg_class|information_schema\s*\.\s*tables)\b(?:\s+(?:as\s+)?(?!where\b|order\b|join\b|inner\b)\w+)?"
@@ -560,6 +564,10 @@ def catalog_rows(query, tables, said):
         else:
             wanted = strings(value) if re.fullmatch(r"'[^']*'(?:\s*::\s*\w+)?", value) else None
         if wanted is None:
+            var = re.match(r"\w+", value)
+            if same is not None and op == "=" and var and var.group(0).lower() in outer and col in ("tablename", "table_name", "relname", "policyname"):
+                same.append(("pol" if col == "policyname" else "tab", value))
+                continue
             return None
         if col == "relkind" and op in ("=", "in") and "r" in wanted:
             if "p" not in wanted:  # a partitioned table is another kind
@@ -580,6 +588,25 @@ def catalog_rows(query, tables, said):
         else:
             rows = [r for r in rows if (r[key] in wanted) == (op in ("=", "in"))]
     return rows
+
+
+def loop_envs(envs, var, rows, same, said):
+    """The variables inside a loop, once per turn: each of envs with each row that meets the `same` conditions. None when one is unknown."""
+    if not same:
+        return [{**e, var: r} for e in envs for r in rows][:MAX_DO]
+    if rows and any(k not in rows[0] for k, _ in same):
+        return None
+    by_key, out = {}, []
+    for r in rows:
+        by_key.setdefault(tuple(r[k] for k, _ in same), []).append(r)
+    for e in envs:
+        key = tuple(text_value(x, e, said) for _, x in same)
+        if None in key:
+            return None
+        out += [{**e, var: r} for r in by_key.get(key, ())]
+        if len(out) > MAX_DO:
+            break
+    return out[:MAX_DO]
 
 
 def split_concat(text):
@@ -669,15 +696,19 @@ def do_statements(line, st, tables, lost=None):
         return []
     body = st[opening.end():st.find(opening.group(0), opening.end())]
     line += st.count("\n", 0, opening.end()) - 1
-    out, loops, said = [], [], {}  # loops: [(variable, its rows or None)], innermost last
+    out, loops, said = [], [], {}  # loops: [(variable, is its query known?, the variables inside it, once per turn)], innermost last
+    dropped = set()  # policies this block has dropped, so it can create them again
     ifs, skips = [], []  # open IFs: does the test pick tables? skips: loop depths where such a test jumps to the next table
 
     def emit(at, text):
         text = text.strip().rstrip(";").strip()
         if len(out) < MAX_DO and RLS_STATEMENT.match(text):
+            if (m := DROP_POLICY.match(text)):
+                dropped.add((norm(m.group(2))[1], m.group(1).strip('"')))
             m = CREATE_POLICY.match(text)
             if m and (t := tables.get(norm(m.group(2))[1])) and m.group(1).strip('"') in t["policies"]:
-                return  # it exists already, so the block skips it or stops there
+                if (norm(m.group(2))[1], m.group(1).strip('"')) not in dropped:
+                    return  # it exists already, so the block skips it or stops there
             out.append((at, text))
 
     def tests(text):
@@ -691,7 +722,7 @@ def do_statements(line, st, tables, lost=None):
                 if any(ifs) or when and not HARMLESS_IF.search(when.group(1)):
                     skips.append(len(loops))
             elif word != "else":
-                picks = not HARMLESS_IF.search(c.group(1)) and any(v and re.search(rf"\b{re.escape(v)}\b", c.group(1), re.I) for v, _ in loops)
+                picks = not HARMLESS_IF.search(c.group(1)) and any(v and re.search(rf"\b{re.escape(v)}\b", c.group(1), re.I) for v, _, _ in loops)
                 ifs = (ifs if word == "if" else ifs[:-1]) + [picks]
 
     for at, piece in statements(body):
@@ -712,25 +743,26 @@ def do_statements(line, st, tables, lost=None):
                 if not end:
                     break
                 source, pos = piece[m.end():end.start()].strip(), end.start()
-                rows = None
+                rows, same, envs = None, [], loops[-1][2] if loops else [{}]
                 if word == "foreach":
                     got = name_list(source, said)
                     rows = None if got is None else [{"": x} for x in got]
                 elif word == "for" and not re.search(r"\.\.", source):
-                    rows = catalog_rows(source, tables, said)
-                loops.append(((m.group(1) or m.group(2) or "").strip().lower(), rows))
+                    rows = catalog_rows(source, tables, said, {v for v, known, _ in loops if known}, same)
+                var = (m.group(1) or m.group(2) or "").strip().lower()
+                inside = loop_envs(envs, var, rows, same, said) if rows is not None and var else None
+                loops.append((var, inside is not None, envs if inside is None else inside))
                 read = end.end()
             elif word == "execute":
-                command, envs = piece[m.end():].strip(), [{}]
+                command, envs = piece[m.end():].strip(), loops[-1][2] if loops else [{}]
                 if (f := re.match(r"(?:pg_catalog\s*\.\s*)?format\s*\(", command, re.I)):
                     command = command[:balanced(command, f.end() - 1)[1]]
-                for var, rows in loops:
-                    if rows is None or not var:
-                        continue  # a command that needs this variable has no value and is left out
-                    envs = [{**e, var: r} for e in envs for r in rows][:MAX_DO]
                 for env in envs:
                     text = text_value(command, env, said)
-                    if text is not None and not ((any(ifs) or skips) and env and ENABLES_RLS.search(text)):
+                    some = (any(ifs) or skips) and env  # an IF picks which turns run it
+                    if text is not None and some and DROP_POLICY.match(text.strip()):
+                        continue  # read as still there: calling a policy gone that may not be would hide a leak
+                    if text is not None and not (some and ENABLES_RLS.search(text)):
                         emit(at, text)
                     elif lost is not None and (ENABLES_RLS.search(command) or any(
                             w in said and ENABLES_RLS.search(said[w]) for w in re.findall(r"\w+", STRINGS.sub(" ", command).lower())[:50])):
@@ -738,7 +770,7 @@ def do_statements(line, st, tables, lost=None):
                         break
                 break
             else:
-                if all(rows is None or rows for _, rows in loops):
+                if not loops or loops[-1][2]:
                     emit(at, piece[m.end():])
                 break
         else:

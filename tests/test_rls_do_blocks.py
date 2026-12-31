@@ -40,6 +40,10 @@ class DoBlocks(unittest.TestCase):
                                f"execute format('create policy %I on public.%I for all to authenticated {OWN}', t || '_own', t); end loop; end $$;")
         self.assertEqual(state["sale"][1], {"sale_own"})
 
+    def test_list_of_values(self):
+        self.closed("do $$ declare t text; begin for t in values ('plot'), ('sale') loop\n"
+                    f"execute format('alter table public.%I enable row level security', t); execute format('create policy own on public.%I for all {OWN}', t); end loop; end $$;")
+
     def test_list_in_a_variable(self):
         self.closed("DO $$ DECLARE tables text[] := ARRAY['plot','sale']; t text; p text; BEGIN FOREACH t IN ARRAY tables LOOP p := 'own ' || t;\n"
                     "EXECUTE 'ALTER TABLE public.' || quote_ident(t) || ' ENABLE ROW LEVEL SECURITY';\n"
@@ -68,6 +72,34 @@ class DoBlocks(unittest.TestCase):
                             "execute format('drop policy if exists %I on public.%I', p.policyname, p.tablename); end loop; end $$;")
         self.assertEqual((state["sale"][1], state["plot"][1]), (set(), set()))
         self.assertNotIn("PL-001", found)
+
+    ON_BOTH = "".join(f"alter table public.{t} enable row level security; create policy old on public.{t} for select using (true);\n" for t in ("sale", "plot"))
+    DROP = "execute format('drop policy if exists %I on public.%I', p.policyname, {});"
+
+    def left(self, block):
+        return {t: s[1] for t, s in read(TWO + self.ON_BOTH + "do $$ declare t text; r record; p record; begin " + block + " end $$;")[0].items()}
+
+    def test_a_loop_inside_a_loop(self):
+        inner = "for p in select policyname from pg_policies where schemaname = 'public' and tablename = OUTER loop " + self.DROP.replace("{}", "OUTER") + " end loop;"
+        self.assertEqual(self.left("foreach t in array array['sale', 'plot'] loop " + inner.replace("OUTER", "t") + " end loop;"), {"sale": set(), "plot": set()})
+        self.assertEqual(self.left("foreach t in array array['sale'] loop " + inner.replace("OUTER", "t") + " end loop;"), {"sale": set(), "plot": {"old"}})
+        self.assertEqual(self.left("for r in select tablename from pg_tables where schemaname = 'public' and tablename like 'pl%' loop " + inner.replace("OUTER", "r.tablename") + " end loop;"),
+                         {"sale": {"old"}, "plot": set()})
+        self.assertEqual(self.left("foreach t in array array['sale', 'plot'] loop " + inner.replace("OUTER", "t") + " execute format('create policy new on public.%I for select using (true)', t); end loop;"),
+                         {"sale": {"new"}, "plot": {"new"}})
+        # an outer loop we cannot read: nothing is called gone
+        self.assertEqual(self.left("for r in select name as tablename from public.settings loop " + inner.replace("OUTER", "r.tablename") + " end loop;"), {"sale": {"old"}, "plot": {"old"}})
+
+    def test_dropped_and_made_again_in_one_block(self):
+        again = "execute format('drop policy if exists old on public.%I', t); execute format('create policy old on public.%I for select using (true)', t);"
+        self.assertEqual(self.left("foreach t in array array['sale', 'plot'] loop " + again + " end loop;"), {"sale": {"old"}, "plot": {"old"}})
+        self.assertEqual(self.left("drop policy if exists old on public.sale; create policy old on public.sale for select using (true);"), {"sale": {"old"}, "plot": {"old"}})
+        _, found = read(TWO + self.ON_BOTH + "do $$ begin drop policy old on public.sale; create policy old on public.sale for select using (true); drop policy old on public.plot; end $$;")
+        self.assertIn("PL-001", found)
+
+    def test_a_loop_that_drops_only_some_policies(self):
+        for body in ("if p.tablename <> 'sale' then " + self.DROP.format("p.tablename") + " end if;", "continue when p.tablename = 'sale'; " + self.DROP.format("p.tablename")):
+            self.assertIn("old", self.left("for p in select policyname, tablename from pg_policies where schemaname = 'public' loop " + body + " end loop;")["sale"], body)
 
     def test_an_open_policy_made_in_a_loop_is_found(self):
         _, found = read(TWO + "do $$ declare t text; begin foreach t in array array['plot', 'sale'] loop execute format('alter table public.%I enable row level security', t);\n"
@@ -142,6 +174,12 @@ class DoBlocks(unittest.TestCase):
             start = time.time()
             read(TWO + f"do $$ begin {body} end $$;")
             self.assertLess(time.time() - start, 2, body[:40])
+        many = "".join(f"create table public.t{i} (id uuid); create policy a on public.t{i} for select using (true); create policy b on public.t{i} for insert with check (true);\n" for i in range(1500))
+        start = time.time()
+        state, _ = read(many + "do $$ declare r record; p record; begin for r in select tablename from pg_tables where schemaname = 'public' loop for p in select policyname from pg_policies "
+                        "where tablename = r.tablename loop execute format('drop policy %I on public.%I', p.policyname, r.tablename); end loop; end loop; end $$;")
+        self.assertLess(time.time() - start, 6)
+        self.assertEqual({len(x[1]) for x in state.values()}, {0})
 
 
 if __name__ == "__main__":
